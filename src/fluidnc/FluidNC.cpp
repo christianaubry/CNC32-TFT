@@ -14,6 +14,9 @@ constexpr uint8_t RT_FEED_MINUS10 = 0x92;
 constexpr uint8_t RT_FEED_PLUS1   = 0x93;
 constexpr uint8_t RT_FEED_MINUS1  = 0x94;
 
+// Sortie FluidNC du pointeur laser (config.yaml : user_outputs: digital0_pin).
+constexpr int LASER_OUTPUT = 0;
+
 MachineState parseState(const String& s) {
   // s = premier champ du rapport, ex "Idle", "Run", "Jog", "Alarm", "Hold:0"...
   if (s.startsWith("Idle"))  return MachineState::Idle;
@@ -73,6 +76,25 @@ void FluidNC::parseLine(const String& line) {
     return;
   }
 
+  // Course machine : réponse à "$/axes/x/max_travel_mm" (ou réglage GRBL
+  // historique $130 / $131 si la carte le renvoie).
+  if (line.startsWith("$")) {
+    int eq = line.indexOf('=');
+    if (eq > 1) {
+      String key = line.substring(0, eq);
+      key.toLowerCase();
+      float v = line.substring(eq + 1).toFloat();
+      int axis = -1;
+      if (key == "$/axes/x/max_travel_mm" || key == "$130") axis = 0;
+      else if (key == "$/axes/y/max_travel_mm" || key == "$131") axis = 1;
+      if (axis >= 0 && v > 0.0f) {
+        _maxTravel[axis] = v;
+        _maxTravelKnown[axis] = true;
+      }
+    }
+    return;
+  }
+
   // Accusés du streaming de jobs.
   if (line == "ok") {
     if (_ackCount < 255) _ackCount++;
@@ -83,15 +105,27 @@ void FluidNC::parseLine(const String& line) {
     Serial.printf("FluidNC RX: %s\n", line.c_str());
     if (_ackCount < 255) _ackCount++;
     _ackError   = true;
+    noteMotion();      // un jog refusé : la cible prévue n'est plus la bonne
     return;
   }
   // 'ALARM:x' : la machine bascule en Alarm ; les flags seront invalidés au
   // prochain rapport d'état. '[MSG:...]' : ignoré.
   if (line.startsWith("ALARM")) {
     _homed = false;
+    _laserOut = -1;    // sorties coupées au reset : état à renvoyer
     _newStatus = true; // Force l'UI à se mettre à jour immédiatement
   }
   if (line.startsWith("[PRB:")) {
+    // [PRB:x,y,z:1] : position machine du contact, ":1" = palpage réussi.
+    int flag = line.indexOf(':', 5);
+    if (flag > 5 && line.charAt(flag + 1) == '1') {
+      float p[3] = {0, 0, 0};
+      if (parseVec3(line.substring(5, flag), p) >= 2) {
+        _probeXY[0] = p[0];
+        _probeXY[1] = p[1];
+        _probeXYValid = true;
+      }
+    }
     if (_expectedProbes > 0) {
       _probesDone++;
       if (_probesDone >= _expectedProbes) {
@@ -176,6 +210,33 @@ void FluidNC::parseStatusReport(const String& body) {
   if (_status.state == MachineState::Alarm) {
     _homePending = false;
     _homed = false;
+    _laserOut = -1;
+  }
+  // Jog borné : hors repos et jog (cycle, palpage, homing, alarme...), la
+  // cible prévue est caduque. Au repos un moment après le dernier jog, tout
+  // est exécuté : on repart de la MPos de ce rapport, à jour.
+  _statusSeq++;
+  if (_status.state != MachineState::Idle && _status.state != MachineState::Jog) {
+    _jogPlanValid = false;
+  } else if (_status.state == MachineState::Idle && _jogPlanValid &&
+             millis() - _jogLastMs > 500) {
+    _jogPlanValid = false;
+  }
+  // Fin de jog : une commande laser partie pendant le jog a pu être refusée ;
+  // l'état voulu sera renvoyé au repos.
+  if (prevState == MachineState::Jog && _status.state == MachineState::Idle) {
+    _laserOut = -1;
+  }
+
+  // Course X/Y : demandée à FluidNC au repos ou en alarme (jamais pendant un
+  // mouvement), toutes les 3 s, 10 essais au plus.
+  if ((!_maxTravelKnown[0] || !_maxTravelKnown[1]) && _travelTries < 10 &&
+      (_status.state == MachineState::Idle || _status.state == MachineState::Alarm) &&
+      (_travelTries == 0 || millis() - _travelReqMs >= 3000)) {
+    _travelReqMs = millis();
+    _travelTries++;
+    if (!_maxTravelKnown[0]) sendLine("$/axes/x/max_travel_mm");
+    if (!_maxTravelKnown[1]) sendLine("$/axes/y/max_travel_mm");
   }
 
   _newStatus = true;
@@ -197,32 +258,108 @@ void FluidNC::requestStatus() {
   if (_serial) _serial->write('?');
 }
 
-void FluidNC::jog(uint8_t axis, float dist, float feedMmMin) {
-  if (axis > 2) return;
+void FluidNC::setWorkZone(const float dim[3]) {
+  for (int i = 0; i < 3; ++i) _zoneDim[i] = dim[i] > 0.0f ? dim[i] : 0.0f;
+}
+
+void FluidNC::jogLimits(uint8_t axis, float* lo, float* hi) const {
+  if (axis < 2) {
+    *lo = 0.0f;
+    if (_zoneDim[axis] > 0.0f)      *hi = _zoneDim[axis];
+    else if (_maxTravelKnown[axis]) *hi = _maxTravel[axis];
+    else                            *hi = INFINITY;
+  } else {
+    *lo = _zoneDim[2] > 0.0f ? -_zoneDim[2] : -INFINITY;
+    *hi = 0.0f;
+  }
+}
+
+void FluidNC::noteMotion() {
+  _jogPlanValid = false;
+  _motionMark   = _statusSeq;
+}
+
+bool FluidNC::jog(uint8_t axis, float dist, float feedMmMin) {
+  if (axis > 2) return false;
   char buf[48];
-  // $J=G91 G21 <axis><dist> F<feed>  (relatif, millimètres)
-  snprintf(buf, sizeof(buf), "$J=G91 G21 %c%.3f F%.0f",
-           AXIS_LETTER[axis], dist, feedMmMin);
+  if (!_homed) {
+    // Pas de repère machine : jog relatif libre (G91, millimètres).
+    snprintf(buf, sizeof(buf), "$J=G91 G21 %c%.3f F%.0f",
+             AXIS_LETTER[axis], dist, feedMmMin);
+    sendLine(buf);
+    noteMotion();
+    return true;
+  }
+  if (!_jogPlanValid) {
+    // Pas de jog en cours : partir de la MPos, à condition qu'elle vienne
+    // d'un rapport à l'arrêt reçu après le dernier mouvement commandé (après
+    // un jog-cancel, la machine décélère encore un moment).
+    if (_status.state != MachineState::Idle || _statusSeq == _motionMark) {
+      requestStatus();
+      return false;
+    }
+    for (int i = 0; i < 3; ++i) _jogPlan[i] = _status.mpos[i];
+    _jogPlanValid = true;
+  }
+  float lo, hi;
+  jogLimits(axis, &lo, &hi);
+  const float from = _jogPlan[axis];
+  float to = from + dist;
+  if (dist > 0.0f && to > hi) to = fmaxf(from, hi);   // ne pas s'éloigner de la zone
+  if (dist < 0.0f && to < lo) to = fminf(from, lo);   // revenir vers elle reste permis
+  if (fabsf(to - from) < 0.0005f) return false;       // en butée de zone
+  // $J=G53 G21 <axis><cible> F<feed>  (cible absolue en coordonnées machine)
+  snprintf(buf, sizeof(buf), "$J=G53 G21 %c%.3f F%.0f",
+           AXIS_LETTER[axis], to, feedMmMin);
   sendLine(buf);
+  _jogPlan[axis] = to;
+  _jogLastMs     = millis();
+  _motionMark    = _statusSeq;
+  return true;
 }
 
 void FluidNC::jogCancel() {
   if (_serial) _serial->write((uint8_t)0x85);
+  noteMotion();
 }
 
-void FluidNC::zeroAxis(uint8_t axis) {
+void FluidNC::zeroAxis(uint8_t axis, float value) {
   if (axis > 2) return;
-  char buf[24];
-  snprintf(buf, sizeof(buf), "G10 L20 P0 %c0", AXIS_LETTER[axis]);
+  char buf[40];
+  snprintf(buf, sizeof(buf), "G10 L20 P0 %c%.3f", AXIS_LETTER[axis], value);
   sendLine(buf);
-  _wzMask |= (1u << axis);
+  _wzMask   |= (1u << axis);
+  _sessMask |= (1u << axis);
   saveWorkZero();
 }
 
-void FluidNC::zeroAll() {
-  sendLine("G10 L20 P0 X0 Y0");
-  _wzMask |= 0x03; // Ajoute X et Y au masque (sans écraser Z si déjà palpé)
+void FluidNC::zeroAll(float x, float y) {
+  char buf[48];
+  snprintf(buf, sizeof(buf), "G10 L20 P0 X%.3f Y%.3f", x, y);
+  sendLine(buf);
+  _wzMask   |= 0x03; // Ajoute X et Y au masque (sans écraser Z si déjà palpé)
+  _sessMask |= 0x03;
   saveWorkZero();
+}
+
+uint8_t FluidNC::axisCheck(uint8_t axis) const {
+  if (axis > 2) return 0;
+  if (_sessMask & (1u << axis)) return 2;
+  if (_wzMask   & (1u << axis)) return 1;
+  return 0;
+}
+
+const char* FluidNC::laserOffCommand() {
+  static char cmd[12];
+  snprintf(cmd, sizeof(cmd), "M65 P%d", LASER_OUTPUT);
+  return cmd;
+}
+
+void FluidNC::setLaserOutput(bool on) {
+  char buf[12];
+  snprintf(buf, sizeof(buf), "%s P%d", on ? "M64" : "M65", LASER_OUTPUT);
+  sendLine(buf);
+  _laserOut = on ? 1 : 0;
 }
 
 void FluidNC::selectWCS(uint8_t wcs) {
@@ -245,6 +382,8 @@ void FluidNC::unlock() {
     _serial->write((uint8_t)0x18); // Soft Reset 2 (demandé par l'utilisateur)
   }
   _homed = false; // Invalide le homing
+  _laserOut = -1; // FluidNC coupe ses sorties au reset
+  noteMotion();
 }
 
 void FluidNC::reset() {
@@ -252,15 +391,23 @@ void FluidNC::reset() {
   // Le soft-reset invalide la référence machine. L'origine pièce est mémorisée.
   _homed = false;
   _homePending = false;
+  _laserOut = -1;
+  noteMotion();
 }
 
-void FluidNC::feedHold()    { if (_serial) _serial->write('!'); }
-void FluidNC::cycleStart()  { if (_serial) _serial->write('~'); }
+void FluidNC::feedHold()    { if (_serial) _serial->write('!'); noteMotion(); }
+void FluidNC::cycleStart()  { if (_serial) _serial->write('~'); noteMotion(); }
 
 void FluidNC::probeZ(float plateThickness, float fastFeed, float slowFeed, float maxDepth) {
   _expectedProbes = 2;
   _probesDone = 0;
   _probeJustFinished = false;
+
+  // Le palpage ne bouge pas en X/Y : on retient l'endroit pour le retour après
+  // M6 (affiné ensuite par la position du contact rapportée dans [PRB:...]).
+  _probeXY[0] = _status.mpos[0];
+  _probeXY[1] = _status.mpos[1];
+  _probeXYValid = true;
 
   char buf[48];
   sendLine("G91");                                   // relatif
@@ -279,7 +426,8 @@ void FluidNC::probeZ(float plateThickness, float fastFeed, float slowFeed, float
   sendLine("G90");                                   // absolu
   snprintf(buf, sizeof(buf), "G10 L20 P0 Z%.3f", plateThickness);
   sendLine(buf);                                     // Z pièce = épaisseur palpeur
-  _wzMask |= (1u << 2);                              // l'axe Z est désormais référencé
+  _wzMask   |= (1u << 2);                            // l'axe Z est désormais référencé
+  _sessMask |= (1u << 2);                            // coche verte sur Z (ORIG)
   saveWorkZero();
   sendLine("G91");                                   // remontée de sécurité
   sendLine("G0 Z5");
@@ -307,12 +455,7 @@ void FluidNC::spindleStop() { sendLine("M5"); }
 void FluidNC::setToolChangePos() {
   for (int i = 0; i < 3; ++i) _tcp[i] = _status.mpos[i];
   _tcpValid = true;
-  saveToolChangePos();
-}
-
-void FluidNC::clearToolChangePos() {
-  _tcpValid = false;
-  _tcp[0] = _tcp[1] = _tcp[2] = 0;
+  _tcpSession = true;
   saveToolChangePos();
 }
 
@@ -383,4 +526,10 @@ void FluidNC::sendLine(const String& line) {
   if (!_serial) return;
   _serial->print(line);
   _serial->write('\n');
+  // Toute ligne peut déplacer la machine (G0, palpage, homing, job...), sauf
+  // les jogs (suivis par jog()), la sortie laser et les lectures de réglages.
+  if (!line.startsWith("$J=") && !line.startsWith("M64") &&
+      !line.startsWith("M65") && !line.startsWith("$/")) {
+    noteMotion();
+  }
 }

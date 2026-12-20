@@ -3,7 +3,7 @@
 
 #include "gcode/GcodeThumb.h"  // gthumb::isGcodeFile (validation d'extension)
 
-bool JobRunner::start(const char* path) {
+bool JobRunner::start(const char* path, const char* preamble) {
   if (isActive() || _fluid == nullptr) return false;
 
   _file = SD.open(path, FILE_READ);
@@ -26,6 +26,11 @@ bool JobRunner::start(const char* path) {
   _head = _tail = _bytesInFlight = 0;
   _pendingM6 = false;
   _macroHead = _macroTail = 0;
+  if (preamble && preamble[0]) {
+    // Passe par la file de macro : envoyée avant le fichier, accusé compris.
+    _macroQueue[0] = preamble;
+    _macroHead = 1;
+  }
   _nextCmd = "";
   _startMs = millis();
   _pausedAccumMs = 0;

@@ -5,6 +5,8 @@
 //   2. rastérisation des segments dans un tampon 1 bit/px.
 // Le parsing est factorisé : streamFile() émet des segments via un callback
 // (EmitFn) ; deux visiteurs s'y branchent (boîte englobante puis raster).
+// La passe 1 relève en plus l'encombrement (Extents) stocké dans l'en-tête du
+// cache, pour la vérification de la capacité d'usinage.
 #include "GcodeThumb.h"
 
 #include <SD.h>
@@ -22,33 +24,58 @@ constexpr int   ARC_STEPS_MAX = 180;     // garde-fou sur les grands arcs
 constexpr float DEG2RAD       = 0.01745329252f;
 constexpr float kTwoPi        = 6.28318530718f;  // TWO_PI est déjà un macro d'Arduino.h
 const char*     THUMB_DIR     = "/thumbs";
+// Signature du format de cache. "CNTF" (sans encombrement) est périmé : ces
+// caches échouent à cacheValid() et sont régénérés au prochain scan.
+const char      MAGIC[5]      = "CNTG";
 
 // En-tête du fichier de cache (.thb). Compact, sans rembourrage.
 struct __attribute__((packed)) ThumbHeader {
-  char     magic[4];   // "CNTE"
+  char     magic[4];   // MAGIC
   uint16_t w, h;
   uint8_t  bpp;        // 8
   uint8_t  reserved;
   uint32_t srcSize;    // taille du G-code source (invalidation principale)
   uint32_t srcMtime;   // date de modif FAT (indice secondaire)
   uint32_t estTimeSec; // Temps d'usinage estimé
+  Extents  ext;        // encombrement (capacité d'usinage)
 };
 
-// État modal du parseur G-code (persiste entre les lignes).
+// État modal du parseur G-code (persiste entre les lignes). Tout est en mm.
 struct GState {
-  float x = 0, y = 0, z = 0;
-  bool  absolute = true;   // G90 (vs G91 relatif)
-  int   motion   = 0;      // mode de déplacement modal courant : 0/1/2/3
-  float feed     = 1000.0f;
+  float    x = 0, y = 0, z = 0;  // position pièce (départ supposé en 0,0,0 pour le tracé)
+  bool     absolute = true;      // G90 (vs G91 relatif)
+  bool     inch     = false;     // G20 (vs G21)
+  int      motion   = 0;         // mode modal : 0..3, 38 = palpage G38.x, -1 = G80
+  int      plane    = 17;        // G17 / G18 / G19
+  float    feed     = 1000.0f;   // mm/min
+  uint8_t  known    = 0;         // axes dont la position pièce est vraiment connue (bit 0 = X)
+  Extents* ext      = nullptr;   // relevé de l'encombrement (passe 1 seulement)
 };
+
+// --- Encombrement -------------------------------------------------------------
+inline void extPut(float* mn, float* mx, uint8_t& mask, int i, float v) {
+  const uint8_t b = (uint8_t)(1u << i);
+  if (!(mask & b)) { mn[i] = mx[i] = v; mask |= b; return; }
+  if (v < mn[i]) mn[i] = v;
+  if (v > mx[i]) mx[i] = v;
+}
+
+// Point atteint en coordonnées pièce ; seuls les axes de `mask` sont retenus.
+inline void extWork(const GState& st, const float p[3], uint8_t mask) {
+  if (!st.ext) return;
+  for (int i = 0; i < 3; ++i)
+    if (mask & (1u << i)) extPut(st.ext->wmin, st.ext->wmax, st.ext->wmask, i, p[i]);
+}
 
 // Callback recevant un segment en coordonnées « monde » (unités du fichier).
 typedef void (*EmitFn)(void* ctx, float x0, float y0, float z0, float x1, float y1, float z1, int motion, float feed);
 
 // --- Interpolation d'un arc G2/G3 en petits segments -----------------------
+// `xyKnown` : X et Y connus au départ et à l'arrivée, l'arc compte alors dans
+// l'encombrement (ses extrémités sont relevées par processLine()).
 void emitArc(const GState& st, float ex, float ey, float ez, int dir,
              bool hasIJ, float I, float J, bool hasR, float R,
-             EmitFn emit, void* ctx) {
+             EmitFn emit, void* ctx, bool xyKnown) {
   const float sx = st.x, sy = st.y;
   float cx, cy;
   if (hasIJ) {                          // centre = départ + (I,J), toujours incrémental
@@ -84,6 +111,22 @@ void emitArc(const GState& st, float ex, float ey, float ez, int dir,
   }
 
   const float sweep = a1 - a0;
+
+  // Encombrement : un arc peut sortir du rectangle de ses extrémités. Ses points
+  // extrêmes sont aux angles 0, 90, 180 et 270 degrés compris dans le balayage.
+  if (st.ext && xyKnown) {
+    for (int k = 0; k < 4; ++k) {
+      const float th = k * (kTwoPi * 0.25f);
+      float d = sweep >= 0 ? th - a0 : a0 - th;     // avance dans le sens de l'arc
+      d = fmodf(d, kTwoPi);
+      if (d < 0) d += kTwoPi;
+      if (d <= fabsf(sweep) + 1e-6f) {
+        const float p[3] = {cx + r * cosf(th), cy + r * sinf(th), 0.0f};
+        extWork(st, p, 0x03);
+      }
+    }
+  }
+
   int steps = (int)ceilf(fabsf(sweep) / (ARC_STEP_DEG * DEG2RAD));
   if (steps < 2) steps = 2;
   if (steps > ARC_STEPS_MAX) steps = ARC_STEPS_MAX;
@@ -126,14 +169,18 @@ static bool parseFloat(char** pptr, float* outVal) {
   return true;
 }
 
+// Une ligne de G-code. Les mots sont d'abord tous relevés puis interprétés :
+// en G-code leur ordre ne compte pas (« X10 G91 » est un déplacement relatif).
 void processLine(char* s, GState& st, EmitFn emit, void* ctx) {
-  float vx = st.x, vy = st.y, vz = st.z;
-  bool  hasX = false, hasY = false, hasZ = false;
-  bool  hasI = false, hasJ = false, hasR = false;
-  float I = 0, J = 0, R = 0;
-  int   lineMotion = st.motion;
-  bool  inParen    = false;
+  float ax[3]  = {0, 0, 0};
+  bool  has[3] = {false, false, false};
+  float I = 0, J = 0, R = 0, F = 0;
+  bool  hasI = false, hasJ = false, hasR = false, hasF = false;
+  int   gc[8];                                       // codes G x10 (G38.2 -> 382)
+  int   ng = 0;
+  bool  inParen = false;
 
+  // 1) Relevé des mots
   for (char* p = s; *p;) {
     char c = *p;
     if (inParen) { if (c == ')') inParen = false; ++p; continue; }
@@ -145,44 +192,148 @@ void processLine(char* s, GState& st, EmitFn emit, void* ctx) {
     const char letter = c;
     ++p;
     float val = 0.0f;
-    if (!parseFloat(&p, &val)) continue;                          // lettre sans nombre (M, T…)
-    
+    if (!parseFloat(&p, &val)) continue;               // lettre sans nombre (M, T…)
+
     switch (letter) {
-      case 'G': {
-        const int g = (int)(val + (val < 0 ? -0.5f : 0.5f));
-        if (g >= 0 && g <= 3) { lineMotion = g; }
-        else if (g == 90) st.absolute = true;
-        else if (g == 91) st.absolute = false;
-        // G20/G21 ignorés : la normalisation gère l'échelle.
-      } break;
-      case 'X': vx = st.absolute ? val : st.x + val; hasX = true; break;
-      case 'Y': vy = st.absolute ? val : st.y + val; hasY = true; break;
-      case 'Z': vz = st.absolute ? val : st.z + val; hasZ = true; break;
+      case 'G': if (ng < 8) gc[ng++] = (int)lroundf(val * 10.0f); break;
+      case 'X': ax[0] = val; has[0] = true; break;
+      case 'Y': ax[1] = val; has[1] = true; break;
+      case 'Z': ax[2] = val; has[2] = true; break;
       case 'I': I = val; hasI = true; break;
       case 'J': J = val; hasJ = true; break;
       case 'R': R = val; hasR = true; break;
-      case 'F': st.feed = val; break;
-      default: break;                                  // S, M, N, T, K… ignorés
+      case 'F': F = val; hasF = true; break;
+      default: break;                                  // S, M, N, T, P, L… ignorés
     }
   }
-  st.motion = lineMotion;
 
-  const bool isArc     = (lineMotion == 2 || lineMotion == 3);
-  const bool xyChanged = (vx != st.x) || (vy != st.y);
-  const bool zChanged  = (vz != st.z);
-
-  if (isArc && (xyChanged || hasI || hasJ)) {
-    // I et J sont optionnels indépendamment (l'absent vaut 0).
-    emitArc(st, vx, vy, vz, lineMotion, hasI || hasJ, I, J, hasR, R, emit, ctx);
-  } else if (!isArc && (xyChanged || zChanged)) {
-    emit(ctx, st.x, st.y, st.z, vx, vy, vz, lineMotion, st.feed); 
+  // 2) Codes G : modes de la ligne, puis commande non modale éventuelle
+  int  motion   = st.motion;
+  bool g53      = false;
+  int  nonModal = 0;       // commande qui consomme les mots d'axes sans être un déplacement
+  for (int k = 0; k < ng; ++k) {
+    const int g = gc[k];
+    switch (g) {
+      case 0: case 10: case 20: case 30: motion = g / 10; break;
+      case 382: case 383: case 384: case 385: motion = 38; break;
+      case 800: motion = -1; break;
+      case 900: st.absolute = true;  break;
+      case 910: st.absolute = false; break;
+      case 200: st.inch = true;  break;
+      case 210: st.inch = false; break;
+      case 170: case 180: case 190: st.plane = g / 10; break;
+      case 530: g53 = true; break;
+      case 540: case 550: case 560: case 570: case 580: case 590:
+        if (st.ext) st.ext->wcsMask |= (uint8_t)(1u << (g / 10 - 54));
+        break;
+      case 100: case 280: case 281: case 300: case 301: case 920: case 921: case 431:
+        nonModal = g;
+        break;
+      default: break;      // G4, G40, G49, G94… sans effet sur la position
+    }
   }
-  st.x = vx; st.y = vy; st.z = vz;
+  st.motion = motion;
+
+  // 3) Unités : tout est ramené en mm
+  const float k = st.inch ? 25.4f : 1.0f;
+  for (int i = 0; i < 3; ++i) ax[i] *= k;
+  I *= k; J *= k; R *= k;
+  if (hasF) st.feed = F * k;
+
+  const bool anyAxis = has[0] || has[1] || has[2];
+  float cur[3] = {st.x, st.y, st.z};
+
+  // Cible en coordonnées pièce. Un axe devient connu sur une cote absolue (G90) ;
+  // en relatif (G91), il reste connu s'il l'était.
+  float   t[3];
+  uint8_t knownAfter = st.known;
+  for (int i = 0; i < 3; ++i) {
+    t[i] = cur[i];
+    if (!has[i]) continue;
+    if (st.absolute) { t[i] = ax[i]; knownAfter |= (uint8_t)(1u << i); }
+    else             { t[i] = cur[i] + ax[i]; }
+  }
+
+  if (nonModal) {
+    switch (nonModal) {
+      case 920:                                        // G92 : la position prend ces cotes
+        for (int i = 0; i < 3; ++i)
+          if (has[i]) { cur[i] = ax[i]; st.known |= (uint8_t)(1u << i); }
+        if (anyAxis && st.ext) st.ext->flags |= EXT_OFFSET;
+        break;
+      case 921:                                        // G92.1 : décalage G92 annulé
+        if (st.ext) st.ext->flags |= EXT_OFFSET;
+        st.known = 0;
+        break;
+      case 100:                                        // G10 : origine modifiée
+        if (st.ext) st.ext->flags |= EXT_OFFSET;
+        for (int i = 0; i < 3; ++i) if (has[i]) st.known &= (uint8_t)~(1u << i);
+        break;
+      case 431:                                        // G43.1 : correction de longueur d'outil
+        if (st.ext) st.ext->flags |= EXT_OFFSET;
+        st.known &= (uint8_t)~0x04u;
+        break;
+      case 280: case 300:                              // G28 / G30 : point intermédiaire,
+        if (anyAxis) {                                 // puis position mémorisée (machine)
+          emit(ctx, st.x, st.y, st.z, t[0], t[1], t[2], 0, st.feed);
+          extWork(st, t, knownAfter);
+          for (int i = 0; i < 3; ++i) cur[i] = t[i];
+        }
+        st.known = 0;
+        break;
+      default: break;                                  // G28.1 / G30.1 : mémorisation seule
+    }
+    st.x = cur[0]; st.y = cur[1]; st.z = cur[2];
+    return;
+  }
+
+  if (g53) {                                           // G53 : cotes machine, cette ligne seulement
+    for (int i = 0; i < 3; ++i) {
+      if (!has[i]) continue;
+      if (st.ext) extPut(st.ext->mmin, st.ext->mmax, st.ext->mmask, i, ax[i]);
+      st.known &= (uint8_t)~(1u << i);                 // cote pièce inconnue ensuite
+    }
+    return;
+  }
+
+  if (motion < 0) return;                              // G80 : pas de déplacement
+
+  if (motion == 38) {                                  // palpage : arrêt au contact, cote finale inconnue
+    for (int i = 0; i < 3; ++i) if (has[i]) knownAfter &= (uint8_t)~(1u << i);
+    st.known = knownAfter;
+    st.x = t[0]; st.y = t[1]; st.z = t[2];
+    return;
+  }
+
+  const bool    isArc     = (motion == 2 || motion == 3);
+  const bool    xyChanged = (t[0] != st.x) || (t[1] != st.y);
+  const bool    zChanged  = (t[2] != st.z);
+  const uint8_t knownBoth = st.known & knownAfter;
+
+  if (isArc && st.plane != 17) {
+    // Arc hors du plan XY : tracé et encombrement approchés par la corde.
+    if (anyAxis) {
+      if (st.ext) st.ext->flags |= EXT_PLANE;
+      emit(ctx, st.x, st.y, st.z, t[0], t[1], t[2], motion, st.feed);
+    }
+  } else if (isArc && (xyChanged || hasI || hasJ)) {
+    // I et J sont optionnels indépendamment (l'absent vaut 0).
+    emitArc(st, t[0], t[1], t[2], motion, hasI || hasJ, I, J, hasR, R, emit, ctx,
+            (knownBoth & 0x03) == 0x03);
+  } else if (!isArc && (xyChanged || zChanged)) {
+    emit(ctx, st.x, st.y, st.z, t[0], t[1], t[2], motion, st.feed);
+  }
+  // Point d'arrivée (ceux d'une droite sont entre le départ, déjà relevé, et l'arrivée)
+  if (anyAxis) extWork(st, t, knownAfter);
+  st.known = knownAfter;
+  st.x = t[0]; st.y = t[1]; st.z = t[2];
 }
 
 // --- Lecture tamponnée du fichier, ligne par ligne -------------------------
-void streamFile(File& f, EmitFn emit, void* ctx, int* lineCount = nullptr) {
+void streamFile(File& f, EmitFn emit, void* ctx, int* lineCount = nullptr,
+                Extents* ext = nullptr) {
   GState st;
+  st.ext = ext;
   char    line[200];
   int     len = 0;
   uint8_t buf[512];
@@ -290,17 +441,19 @@ bool readSrcMeta(const char* path, uint32_t* size, uint32_t* mtime) {
 }
 
 bool writeCache(const char* path, const uint8_t* bits, size_t n,
-                uint32_t srcSize, uint32_t srcMtime, uint32_t estTimeSec) {
+                uint32_t srcSize, uint32_t srcMtime, uint32_t estTimeSec,
+                const Extents& ext) {
   if (!SD.exists(THUMB_DIR)) SD.mkdir(THUMB_DIR);
   const String cp = cachePath(path);
   File c = SD.open(cp.c_str(), FILE_WRITE);            // "w" : crée/tronque
   if (!c) return false;
 
   ThumbHeader h;
-  memcpy(h.magic, "CNTF", 4);
+  memcpy(h.magic, MAGIC, 4);
   h.w = THUMB_W; h.h = THUMB_H; h.bpp = 8; h.reserved = 0;
   h.srcSize = srcSize; h.srcMtime = srcMtime;
   h.estTimeSec = estTimeSec;
+  h.ext = ext;
 
   bool ok = c.write((const uint8_t*)&h, sizeof h) == sizeof h;
   ok = ok && (c.write(bits, n) == n);
@@ -346,7 +499,7 @@ bool cacheValid(const char* gcodePath, uint32_t srcSize, uint32_t srcMtime) {
   if (c.read((uint8_t*)&h, sizeof h) != (int)sizeof h) { c.close(); return false; }
   c.close();
   
-  if (memcmp(h.magic, "CNTF", 4) != 0) return false;
+  if (memcmp(h.magic, MAGIC, 4) != 0) return false;
   if (h.w != THUMB_W || h.h != THUMB_H) return false;
   if (h.srcSize != srcSize) return false;
   if (h.srcMtime != 0 && srcMtime != 0 && h.srcMtime != srcMtime) return false;
@@ -368,7 +521,9 @@ bool generate(const char* gcodePath, uint32_t srcSize, uint32_t srcMtime) {
   if (!f) return false;
   
   BBox bb{0, 0, 0, 0, false, 0};
-  streamFile(f, bboxEmit, &bb, nullptr);
+  Extents ext;
+  memset(&ext, 0, sizeof ext);
+  streamFile(f, bboxEmit, &bb, nullptr, &ext);
   f.close();
 
   // Tampon miniature (648 o sur la pile).
@@ -401,7 +556,8 @@ bool generate(const char* gcodePath, uint32_t srcSize, uint32_t srcMtime) {
     }
   }
 
-  return writeCache(gcodePath, bits, sizeof bits, srcSize, srcMtime, (uint32_t)bb.timeSec + 30);
+  return writeCache(gcodePath, bits, sizeof bits, srcSize, srcMtime,
+                    (uint32_t)bb.timeSec + 30, ext);
 }
 
 #include <vector>
@@ -476,7 +632,7 @@ bool load(const char* gcodePath, uint8_t* outBits, size_t outCap,
     Serial.printf("load: failed to read ThumbHeader for %s\n", gcodePath);
     c.close(); return false;
   }
-  if (memcmp(hd.magic, "CNTF", 4) != 0) {
+  if (memcmp(hd.magic, MAGIC, 4) != 0) {
     Serial.printf("load: bad magic for %s\n", gcodePath);
     c.close(); return false;
   }
@@ -496,6 +652,21 @@ bool load(const char* gcodePath, uint8_t* outBits, size_t outCap,
   if (w) *w = hd.w;
   if (h) *h = hd.h;
   if (estTimeSec) *estTimeSec = hd.estTimeSec;
+  return true;
+}
+
+bool readExtents(const char* gcodePath, Extents* out) {
+  uint32_t srcSize, srcMtime;
+  if (!readSrcMeta(gcodePath, &srcSize, &srcMtime)) return false;
+  File c = SD.open(cachePath(gcodePath).c_str(), FILE_READ);
+  if (!c) return false;
+  ThumbHeader h;
+  const bool rd = c.read((uint8_t*)&h, sizeof h) == (int)sizeof h;
+  c.close();
+  if (!rd || memcmp(h.magic, MAGIC, 4) != 0) return false;
+  if (h.srcSize != srcSize) return false;              // G-code modifié depuis l'analyse
+  if (h.srcMtime != 0 && srcMtime != 0 && h.srcMtime != srcMtime) return false;
+  if (out) *out = h.ext;
   return true;
 }
 

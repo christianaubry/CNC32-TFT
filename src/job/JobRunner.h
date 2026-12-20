@@ -23,8 +23,9 @@ class JobRunner {
   void begin(FluidNC* fluid) { _fluid = fluid; }
 
   // Ouvre `path` et démarre le streaming. Renvoie false si l'ouverture échoue
-  // ou si un job est déjà en cours.
-  bool start(const char* path);
+  // ou si un job est déjà en cours. `preamble` (optionnel) est envoyé juste
+  // avant la première ligne du fichier, avec suivi d'accusé (ex. "M65 P0").
+  bool start(const char* path, const char* preamble = nullptr);
 
   // À appeler très souvent depuis loop() : avance le streaming selon les accusés.
   void pump();

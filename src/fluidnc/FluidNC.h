@@ -39,14 +39,30 @@ class FluidNC {
   void requestStatus();
 
   // --- Mouvement -----------------------------------------------------------
-  // Jog relatif d'un axe (0=X,1=Y,2=Z) de `dist` mm au feed `feedMmMin`.
-  void jog(uint8_t axis, float dist, float feedMmMin);
+  // Jog d'un axe (0=X,1=Y,2=Z) de `dist` mm au feed `feedMmMin`.
+  // Sans homing : jog relatif libre (G91), comme pour dégager une butée.
+  // Après homing : jog vers une cible absolue en coordonnées machine (G53),
+  // bornée à la zone d'usinage (setWorkZone). La cible part de celle du jog
+  // précédent (les rapports d'état, à 5 Hz, sont en retard sur la file) ;
+  // sans jog en cours, de la MPos d'un rapport reçu à l'arrêt après le dernier
+  // mouvement. Hors zone, on peut toujours revenir vers la zone, jamais s'en
+  // éloigner. Retourne false si rien n'est envoyé (en butée de zone, ou
+  // position pas encore sûre : réessayer au rapport suivant).
+  bool jog(uint8_t axis, float dist, float feedMmMin);
   // Annule le jog en cours (octet temps réel 0x85).
   void jogCancel();
+  // Zone d'usinage en coordonnées machine après homing : X dans [0, dim X],
+  // Y dans [0, dim Y], Z dans [-dim Z, 0]. Une cote à 0 = non renseignée :
+  // X/Y prennent alors la course lue dans FluidNC si elle est connue, Z n'est
+  // borné qu'en haut (0 machine).
+  void setWorkZone(const float dim[3]);
 
   // --- Origines / zéro -----------------------------------------------------
-  void zeroAxis(uint8_t axis);   // met l'axe courant à 0 dans le WCS actif
-  void zeroAll();                // X=Y=Z=0 (définit l'origine pièce)
+  // Donne la valeur `value` à la position courante de l'axe dans le WCS actif
+  // (0 = origine sous la broche ; -décalage = origine sous la croix laser).
+  void zeroAxis(uint8_t axis, float value = 0.0f);
+  // Origine X/Y : la position courante prend les valeurs (x, y).
+  void zeroAll(float x = 0.0f, float y = 0.0f);
   void selectWCS(uint8_t wcs);   // 0..5 -> G54..G59
 
   // --- Cycles --------------------------------------------------------------
@@ -66,8 +82,33 @@ class FluidNC {
   bool         hasToolChangePos() const { return _tcpValid; }
   const float* toolChangePos()    const { return _tcp; }     // 3 floats machine
   void setToolChangePos();        // capture la MPos courante + persiste en NVS
-  void clearToolChangePos();      // efface (NVS compris)
   void gotoToolChangePos(float feedMmMin);  // déplacement G53 (Z d'abord)
+
+  // --- Coches de l'écran ORIG ----------------------------------------------
+  // 0 = jamais défini, 1 = valeur sauvegardée (NVS) non revalidée depuis la
+  // mise sous tension, 2 = réglé pendant cette session.
+  uint8_t axisCheck(uint8_t axis) const;
+  uint8_t toolChangeCheck() const { return _tcpSession ? 2 : (_tcpValid ? 1 : 0); }
+
+  // --- Dernier palpage Z (coord. machine X/Y, RAM) -------------------------
+  // Sert au repositionnement après un changement d'outil (M6).
+  bool         hasProbeXY() const { return _probeXYValid; }
+  const float* probeXY()    const { return _probeXY; }
+
+  // --- Course machine X/Y (lue dans FluidNC : $/axes/x|y/max_travel_mm) -----
+  // La broche se déplace de 0 à maxTravel en coordonnées machine. Tant que la
+  // valeur n'a pas été lue, seul le bas de course (0) est connu.
+  bool  hasMaxTravel(uint8_t axis) const { return axis < 2 && _maxTravelKnown[axis]; }
+  float maxTravel(uint8_t axis)    const { return axis < 2 ? _maxTravel[axis] : 0.0f; }
+
+  // --- Pointeur laser (sortie numérique FluidNC, M64/M65) ------------------
+  // Allume ou éteint la sortie et mémorise l'état envoyé.
+  void   setLaserOutput(bool on);
+  // État envoyé : -1 inconnu (démarrage, reset, alarme), 0 éteint, 1 allumé.
+  int8_t laserOutput() const { return _laserOut; }
+  // À appeler quand l'extinction part par un autre chemin (début de fichier).
+  void   noteLaserOff() { _laserOut = 0; }
+  static const char* laserOffCommand();   // "M65 P0"
 
   // --- Overrides d'avance (temps réel) -------------------------------------
   // delta = +10 / -10 / +1 / -1 (autres valeurs ignorées). Voir bytes GRBL.
@@ -109,9 +150,20 @@ class FluidNC {
   void loadWorkZero();
   void saveWorkZero();
 
+  void noteMotion();             // un mouvement a pu commencer : plan de jog caduc
+  void jogLimits(uint8_t axis, float* lo, float* hi) const;
+
   HardwareSerial* _serial = nullptr;
   String   _rx;
   MachineStatus _status;
+  uint32_t _statusSeq = 0;        // nombre de rapports d'état reçus
+
+  // Jog borné (après homing) : cible machine des jogs déjà envoyés.
+  float    _zoneDim[3]  = {0, 0, 0};
+  float    _jogPlan[3]  = {0, 0, 0};
+  bool     _jogPlanValid = false;
+  uint32_t _jogLastMs   = 0;      // dernier jog envoyé
+  uint32_t _motionMark  = 0;      // _statusSeq au dernier mouvement commandé
   float    _wco[3] = {0, 0, 0};   // dernier Work Coordinate Offset rapporté
 
   bool     _newStatus = false;
@@ -119,12 +171,27 @@ class FluidNC {
   // Flags de session
   bool     _homed      = false;   // homing validé
   bool     _homePending = false;  // $H envoyé, en attente de retour Idle
-  uint8_t  _wzMask     = 0;       // bits 0..2 : axes X/Y/Z mis à zéro
+  uint8_t  _wzMask     = 0;       // bits 0..2 : axes X/Y/Z mis à zéro (persisté)
+  uint8_t  _sessMask   = 0;       // bits 0..2 : axes réglés depuis la mise sous tension
   bool     _workZeroRestored = false; // indique si le WCO a été restauré vers GRBL
 
   // Position de changement d'outil (machine), persistée
   float    _tcp[3]   = {0, 0, 0};
   bool     _tcpValid = false;
+  bool     _tcpSession = false;   // définie depuis la mise sous tension
+
+  // Dernier palpage Z : position machine X/Y au lancement du palpage
+  float    _probeXY[2]   = {0, 0};
+  bool     _probeXYValid = false;
+
+  // Sortie du pointeur laser : -1 inconnu, 0 éteint, 1 allumé
+  int8_t   _laserOut = -1;
+
+  // Course machine X/Y lue dans la configuration FluidNC
+  float    _maxTravel[2]      = {0, 0};
+  bool     _maxTravelKnown[2] = {false, false};
+  uint32_t _travelReqMs = 0;
+  uint8_t  _travelTries = 0;
 
   // Accusés ok/error
   uint8_t  _ackCount   = 0;
