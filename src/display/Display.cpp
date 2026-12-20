@@ -122,6 +122,10 @@ void display_init() {
   lcd.fillScreen(TFT_BLACK);
   display_set_brightness(220);
   lcd.drawPng(splash_screen_png, splash_screen_png_size, 0, 0);
+  // LovyanGFX garde son decodeur PNG (~50 Ko, dont un dictionnaire de 32 Ko)
+  // pour le reutiliser : le splash est le seul PNG, on le rend tout de suite.
+  // Sans cela, il manque cette memoire a LVGL, a la carte SD et aux miniatures.
+  lcd.releasePngMemory();
   delay(3000);
   lcd.fillScreen(TFT_BLACK);
 

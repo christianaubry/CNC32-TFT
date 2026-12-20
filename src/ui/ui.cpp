@@ -22,6 +22,7 @@
 //
 // Le code reste en positionnement absolu (comme la v1) pour un controle fin sur
 // un petit ecran tactile resistif (cibles genereuses).
+#include <errno.h>
 #include "ui.h"
 
 #include <lvgl.h>
@@ -33,6 +34,7 @@
 #include <string.h>
 
 #include "display/Display.h"
+#include "memlog.h"
 #include "storage/Storage.h"
 #include "gcode/GcodeThumb.h"
 #include <Preferences.h>
@@ -58,35 +60,94 @@ static const float ORIGIN_SAFE_Z    = 5.0f;
 static const uint32_t LASER_IDLE_MS = 3UL * 60UL * 1000UL;
 // Croix hors de portee de la fraise : clignotement (demi-periode, ms).
 static const uint32_t LASER_BLINK_MS = 250;
+// Reglage de l'intensite (REGL) : la croix s'allume pendant le reglage et
+// jusqu'a 3 s apres. Ecart minimal entre deux commandes laser (ms).
+static const uint32_t LASER_PREVIEW_MS = 3000;
+static const uint32_t LASER_CMD_MS     = 100;
 // Mesure du decalage laser : pas de la mini-croix de jog.
 static const float MES_STEPS[3]  = {0.1f, 1.0f, 10.0f};
 static const char* MES_LABELS[3] = {"0.1", "1", "10"};
 static char g_currentDir[128]     = "/";     // dossier scanne pour les G-code
 static const int   MAX_FILES      = 24;
 
-// --- Palette (graphite neutre, accent configurable) ------------------------- //
-#define C_BG      lv_color_hex(0x111113)
-#define C_RAIL    lv_color_hex(0x16161A)
-#define C_CARD    lv_color_hex(0x1B1B1E)
-#define C_CARD2   lv_color_hex(0x232327)
-#define C_BORDER  lv_color_hex(0x2C2C31)
-#define C_LINE    lv_color_hex(0x34343A)
+// --- Palette : mode sombre (graphite) ou clair, accent configurable --------- //
+// Le mode est choisi dans REGL, persiste en NVS ("ui" / "light") et applique au
+// demarrage, avant la construction des pages : en changer redemarre l'ecran.
+// Les couleurs du mode clair sont assombries pour garder un contraste d'au
+// moins 4.5:1 sur le blanc des cartes (textes d'etat, d'accent, d'axes).
+struct Theme {
+  bool     dark;
+  uint32_t bg, rail, card, card2, border, line;     // fonds et traits
+  uint32_t txt, sub, mute;                          // textes : principal, second, discret
+  uint32_t x, y, z;                                 // axes (X rouge, Y vert, Z bleu)
+  uint32_t ok, warn, err;                           // etats
+  uint32_t okBg, warnBg, errBg, errPress;           // fonds teintes des etats
+  uint32_t well;                                    // creux de l'apercu (DETAIL, USIN)
+  uint32_t thumbBg, thumbInk;                       // miniatures : fond -> trace
+  uint32_t laserOnBg, laserOnBd, laserOnTx, laserNaTx;
+  uint32_t knob;                                    // bouton des interrupteurs
+  uint32_t accTx;                                   // texte sur un aplat d'accent
+  uint8_t  accTint;                                 // part d'accent du fond teinte (/255)
+  uint8_t  veilOpa;                                 // voile sous les messages
+};
+static const Theme THEME_DARK = {
+  true,
+  0x111113, 0x16161A, 0x1B1B1E, 0x232327, 0x2C2C31, 0x34343A,
+  0xF0F0F2, 0xA8A8AE, 0x6E6E73,
+  0xFF5A5F, 0x39C77D, 0x5B8DEF,
+  0x2ECC71, 0xFFB020, 0xFF5A5F,
+  0x16301F, 0x2A2210, 0x301618, 0x4A1C20,
+  0x0E0E10,
+  0x1E2328, 0xFFEBC8,
+  0x3A1416, 0xFF4A4A, 0xFF7070, 0x5E5E64,
+  0xF0F0F2,
+  0x071018,
+  42, LV_OPA_70,
+};
+static const Theme THEME_LIGHT = {
+  false,
+  0xF1F1F4, 0xE7E7EC, 0xFFFFFF, 0xF4F4F7, 0xD4D4DB, 0xC4C4CD,
+  0x17171B, 0x4E4E56, 0x6E6E78,
+  0xC42A31, 0x177A43, 0x2F64CC,
+  0x177A43, 0x8F5B00, 0xC42A31,
+  0xE3F3E9, 0xFFF1D6, 0xFCE4E5, 0xF6CDD0,
+  0xF5F5F8,
+  0xEDEFF2, 0x232D3C,
+  0xFDE4E4, 0xD93030, 0xC62828, 0x9A9AA3,
+  0xFFFFFF,
+  0xFFFFFF,
+  31, LV_OPA_50,
+};
+static const Theme* g_th = &THEME_DARK;
+static bool g_lightMode = false;    // mode applique depuis le demarrage
+
+#define C_BG      lv_color_hex(g_th->bg)
+#define C_RAIL    lv_color_hex(g_th->rail)
+#define C_CARD    lv_color_hex(g_th->card)
+#define C_CARD2   lv_color_hex(g_th->card2)
+#define C_BORDER  lv_color_hex(g_th->border)
+#define C_LINE    lv_color_hex(g_th->line)
 // Accent runtime (« couleur de reference ») : choisi dans REGL, persiste en NVS,
-// applique au boot. C_ACC / C_ACC_BG / C_ACC_TX sont desormais des variables
-// (et non des #define) pour pouvoir etre recalculees — cf. apply_accent().
+// applique au boot. C_ACC / C_ACC_BG / C_ACC_TX sont des variables pour pouvoir
+// etre recalculees — cf. apply_accent().
 static lv_color_t C_ACC;        // accent principal
 static lv_color_t C_ACC_BG;     // fond teinte de l'accent
-static lv_color_t C_ACC_TX;     // texte sombre lisible sur l'accent
-#define C_TXT     lv_color_hex(0xF0F0F2)
-#define C_MUTE    lv_color_hex(0x6E6E73)
-#define C_SUB     lv_color_hex(0xA8A8AE)
-#define C_X       lv_color_hex(0xFF5A5F)
-#define C_Y       lv_color_hex(0x39C77D)
-#define C_Z       lv_color_hex(0x5B8DEF)   // axe Z : bleu fixe (convention X rouge / Y vert / Z bleu)
-#define C_OK      lv_color_hex(0x2ECC71)
-#define C_WARN    lv_color_hex(0xFFB020)
-#define C_ERR     lv_color_hex(0xFF5A5F)
-static lv_color_t C_THUMB;      // miniatures : teinte claire de l'accent
+static lv_color_t C_ACC_TX;     // texte lisible sur un aplat d'accent
+#define C_TXT     lv_color_hex(g_th->txt)
+#define C_MUTE    lv_color_hex(g_th->mute)
+#define C_SUB     lv_color_hex(g_th->sub)
+#define C_X       lv_color_hex(g_th->x)
+#define C_Y       lv_color_hex(g_th->y)
+#define C_Z       lv_color_hex(g_th->z)    // axe Z : bleu fixe (convention X rouge / Y vert / Z bleu)
+#define C_OK      lv_color_hex(g_th->ok)
+#define C_WARN    lv_color_hex(g_th->warn)
+#define C_ERR     lv_color_hex(g_th->err)
+#define C_OK_BG   lv_color_hex(g_th->okBg)
+#define C_WARN_BG lv_color_hex(g_th->warnBg)
+#define C_ERR_BG  lv_color_hex(g_th->errBg)
+#define C_ERR_PR  lv_color_hex(g_th->errPress)
+#define C_WELL    lv_color_hex(g_th->well)
+#define C_KNOB    lv_color_hex(g_th->knob)
 
 #define F12 &lv_font_montserrat_12
 #define F14 &lv_font_montserrat_14
@@ -112,14 +173,16 @@ int        g_nunchukSensitivity = 50;
 // Palette proposee dans l'ecran REGL. L'index choisi est persiste en NVS
 // ("ui" / "accent_idx") et relu au boot par ui_init(). C_ACC etant utilise a la
 // construction de TOUTES les pages, un changement n'est visible qu'apres reboot.
-struct AccentDef { const char* name; uint32_t hex; };
+// Chaque accent a sa variante pour le mode clair, plus sombre (texte d'accent
+// lisible sur blanc, texte blanc lisible sur l'accent).
+struct AccentDef { const char* name; uint32_t hex, light; };
 static const AccentDef g_accentPalette[] = {
-  { "Bleu",   0x2E90FF },
-  { "Cyan",   0x22C3D6 },
-  { "Vert",   0x2ECC71 },
-  { "Ambre",  0xFFB020 },
-  { "Orange", 0xFF7A1A },
-  { "Violet", 0x9B7BFF },
+  { "Bleu",   0x2E90FF, 0x1A64C0 },
+  { "Cyan",   0x22C3D6, 0x0A7280 },
+  { "Vert",   0x2ECC71, 0x177A43 },
+  { "Ambre",  0xFFB020, 0x8F5B00 },
+  { "Orange", 0xFF7A1A, 0xB24900 },
+  { "Violet", 0x9B7BFF, 0x6A4ED6 },
 };
 static const uint8_t ACCENT_COUNT = sizeof(g_accentPalette) / sizeof(g_accentPalette[0]);
 static const uint8_t ACCENT_DEFAULT = 4;   // 0=Bleu 1=Cyan 2=Vert 3=Ambre 4=Orange 5=Violet
@@ -129,11 +192,10 @@ static uint8_t g_accentIdx = ACCENT_DEFAULT;
 static void apply_accent(uint8_t idx) {
   if (idx >= ACCENT_COUNT) idx = 0;
   g_accentIdx = idx;
-  C_ACC    = lv_color_hex(g_accentPalette[idx].hex);
-  C_ACC_BG = lv_color_mix(C_ACC, lv_color_hex(0x111113), 42);   // ~16 % d'accent sur le fond
-  C_ACC_TX = lv_color_hex(0x071018);                            // texte sombre lisible
-  // Miniatures : teinte claire derivee de l'accent. (L'axe Z reste bleu fixe : C_Z.)
-  C_THUMB  = lv_color_mix(lv_color_hex(0xFFFFFF), C_ACC, 110);  // accent eclairci (miniatures)
+  C_ACC    = lv_color_hex(g_th->dark ? g_accentPalette[idx].hex : g_accentPalette[idx].light);
+  // Fond teinte : ~16 % d'accent sur le fond sombre, ~12 % sur le blanc.
+  C_ACC_BG = lv_color_mix(C_ACC, g_th->dark ? C_BG : C_CARD, g_th->accTint);
+  C_ACC_TX = lv_color_hex(g_th->accTx);
 }
 
 static lv_obj_t* g_content;
@@ -172,7 +234,9 @@ static bool      g_laserEnabled  = false;  // option « Pointeur laser »
 static float     g_laserOfs[2]   = {0, 0}; // decalage X/Y = broche memorisee - position croix
 static bool      g_orgByLaser    = false;  // origine X/Y prise a la croix (NVS)
 static bool      g_laserManualOff = false; // coupee a la main (pastille)
-static bool      g_laserFinalOff  = false; // M65 unique a envoyer apres desactivation
+static bool      g_laserFinalOff  = false; // extinction unique a envoyer apres desactivation
+static uint8_t   g_laserPct       = 100;   // intensite de la croix (PWM, %), NVS "laser_pct"
+static uint32_t  g_laserPreviewUntil = 0;  // apercu de l'intensite (REGL) jusqu'a cet instant
 static uint32_t  g_lastActivityMs = 0;     // derniere action hors tactile (Nunchuk)
 static LaserView g_laserView = LZ_INIT;    // etat logique (allumee, eteinte...)
 static LaserView g_laserShown = LZ_INIT;   // etat affiche (suit le clignotement)
@@ -180,6 +244,7 @@ static uint32_t  g_lastJogMs = 0;          // dernier jog envoye depuis l'ecran
 static LaserView g_laserViewAtPress = LZ_INIT; // etat vu au moment de l'appui
 static lv_obj_t* g_laserPill[3];           // pastilles LASER : PILOT, ORIG, Mesure
 static lv_obj_t* g_laserSub;               // REGL : sous-titre « actif | X .. Y .. »
+static lv_obj_t* g_laserPctLbl;            // REGL : valeur de l'intensite « 60 % »
 
 // Dimensions d'usinage (zone utilisable depuis le 0 du homing), NVS "ui".
 // X et Y obligatoires, Z en option ; 0 = non renseigne. En coordonnees
@@ -238,6 +303,10 @@ static lv_obj_t* g_probeLastLbl;
 // Miniatures : tampons alloues dynamiquement (palette + bitmap 1bpp) + dsc.
 struct ThumbBuf { uint8_t* data; lv_img_dsc_t dsc; };
 static ThumbBuf g_thumbs[MAX_FILES + 2];   // +2 : apercu detail et usinage
+// Lignes dont la miniature n'a pas pu etre chargee : pas de nouvel essai a
+// chaque tour de boucle, seulement apres un defilement ou une nouvelle liste.
+static uint32_t g_thumbFailMask = 0;
+static_assert(MAX_FILES <= 32, "g_thumbFailMask : un bit par ligne");
 
 // ========================================================================== //
 //  Helpers de creation
@@ -300,11 +369,16 @@ static lv_obj_t* button(lv_obj_t* parent, const char* txt, int x, int y, int w, 
 #define THUMB_POOL_SIZE 5
 static uint8_t* g_thumb_pool[THUMB_POOL_SIZE] = {nullptr};
 static bool g_thumb_pool_used[THUMB_POOL_SIZE] = {false};
+// Memoire a laisser libre quand on alloue un tampon de miniature : la carte
+// SD (4 Ko par fichier ouvert, dossiers), LVGL (memes malloc, LV_MEM_CUSTOM)
+// et les popups en ont besoin. Sans elle, la SD ne peut plus ouvrir de dossier.
+static const size_t THUMB_HEAP_MARGIN = 16 * 1024;
 
 static uint8_t* alloc_thumb_buffer() {
   const size_t tc_size = gthumb::THUMB_BYTES * sizeof(lv_color_t);
   for (int i = 0; i < THUMB_POOL_SIZE; i++) {
     if (!g_thumb_pool[i]) {
+      if (mem_free8() < tc_size + THUMB_HEAP_MARGIN) continue;
       g_thumb_pool[i] = (uint8_t*)malloc(tc_size);
     }
     if (g_thumb_pool[i] && !g_thumb_pool_used[i]) {
@@ -337,32 +411,34 @@ static lv_obj_t* make_thumb(lv_obj_t* parent, const char* gpath, int targetPx, i
     g_thumbs[slot].data = nullptr;
   }
 
-  uint8_t* tmp = (uint8_t*)malloc(bytes);
-  if (!tmp) return nullptr;
-
   uint8_t* buf = alloc_thumb_buffer();
-  if (!buf) { free(tmp); return nullptr; }
+  if (!buf) {
+    Serial.printf("Miniature %s : memoire insuffisante\n", gpath);
+    mem_log("miniature");
+    return nullptr;
+  }
 
   uint16_t w = gthumb::THUMB_W, h = gthumb::THUMB_H;
 
-  if (!gthumb::load(gpath, tmp, bytes, &w, &h, estTimeSec)) {
-    free(tmp); free_thumb_buffer(buf); return nullptr;
+  // Le cache 8 bits est lu a la fin du tampon couleur puis etendu sur place,
+  // du debut vers la fin : l'octet i est lu avant que l'ecriture du pixel i
+  // ne l'atteigne, et aucun tampon intermediaire n'est alloue.
+  uint8_t* raw = buf + tc_size - bytes;
+  if (!gthumb::load(gpath, raw, bytes, &w, &h, estTimeSec)) {
+    free_thumb_buffer(buf); return nullptr;
   }
 
-  // Conversion 8-bit cache -> TRUE_COLOR
+  // Conversion 8-bit cache -> TRUE_COLOR : degrade du fond de la miniature
+  // (val 0) vers la couleur du trace (val 255), selon le mode.
   lv_color_t* cbuf = (lv_color_t*)buf;
+  const int r0 = (g_th->thumbBg >> 16) & 0xFF, g0 = (g_th->thumbBg >> 8) & 0xFF, b0 = g_th->thumbBg & 0xFF;
+  const int r1 = (g_th->thumbInk >> 16) & 0xFF, g1 = (g_th->thumbInk >> 8) & 0xFF, b1 = g_th->thumbInk & 0xFF;
   for (size_t i = 0; i < bytes; ++i) {
-    uint8_t val = tmp[i];
-    if (val == 0) {
-      cbuf[i] = lv_color_make(30, 35, 40);
-    } else {
-      uint8_t r = 30 + ((255 - 30) * val) / 255;
-      uint8_t g = 35 + ((235 - 35) * val) / 255;
-      uint8_t b = 40 + ((200 - 40) * val) / 255;
-      cbuf[i] = lv_color_make(r, g, b);
-    }
+    const int val = raw[i];
+    cbuf[i] = lv_color_make((uint8_t)(r0 + ((r1 - r0) * val) / 255),
+                            (uint8_t)(g0 + ((g1 - g0) * val) / 255),
+                            (uint8_t)(b0 + ((b1 - b0) * val) / 255));
   }
-  free(tmp);
 
   ThumbBuf& tb = g_thumbs[slot];
   tb.data = buf;
@@ -692,8 +768,8 @@ static void set_check_label(lv_obj_t* btn, const char* base, uint8_t level) {
   lv_obj_t* l = lv_obj_get_child(btn, 0);
   if (!l) return;
   char b[64];
-  if (level >= 2)      snprintf(b, sizeof(b), "%s #2ECC71 " LV_SYMBOL_OK "#", base);
-  else if (level == 1) snprintf(b, sizeof(b), "%s #FFB020 " LV_SYMBOL_OK "#", base);
+  if (level >= 2)      snprintf(b, sizeof(b), "%s #%06lX " LV_SYMBOL_OK "#", base, (unsigned long)g_th->ok);
+  else if (level == 1) snprintf(b, sizeof(b), "%s #%06lX " LV_SYMBOL_OK "#", base, (unsigned long)g_th->warn);
   else                 snprintf(b, sizeof(b), "%s", base);
   lv_label_set_text(l, b);
 }
@@ -846,19 +922,22 @@ static void cb_calibrate(lv_event_t*) { display_calibrate(); }
 //  Pointeur laser en croix
 // ========================================================================== //
 // Le TFT decide seul (regles de la plus forte a la plus faible) :
-//   option desactivee -> jamais (un seul M65 a la desactivation) ;
+//   option desactivee -> jamais (une seule extinction a la desactivation) ;
 //   homing pas fait, alarme, porte, homing en cours -> eteinte ;
-//   usinage, pause, M6 -> eteinte (M65 juste avant le fichier) ;
+//   usinage, pause, M6 -> eteinte (extinction juste avant le fichier) ;
+//   reglage de l'intensite dans REGL -> allumee (apercu, jusqu'a 3 s apres) ;
 //   ecran autre que PILOT / ORIG / Mesure -> eteinte ;
 //   aucune action depuis 3 min -> eteinte (toucher, jog, Nunchuk : rallume) ;
 //   coupee a la main (pastille) -> eteinte tant qu'on reste sur ces ecrans ;
 //   sinon allumee.
-// M64 / M65 ne partent qu'au repos (Idle), hors job, et seulement quand l'etat
-// voulu differe de l'etat envoye (renvoye apres alarme / reset).
-#define LASER_ON_BG  lv_color_hex(0x3A1416)
-#define LASER_ON_BD  lv_color_hex(0xFF4A4A)
-#define LASER_ON_TX  lv_color_hex(0xFF7070)
-#define LASER_NA_TX  lv_color_hex(0x5E5E64)
+// La sortie est en PWM : M67 E0 Q<intensite> allume, M67 E0 Q0 eteint. Ces
+// commandes ne partent qu'au repos (Idle), hors job, et seulement quand l'etat
+// voulu differe de l'etat envoye (renvoye apres alarme / reset, ou quand
+// l'intensite change).
+#define LASER_ON_BG  lv_color_hex(g_th->laserOnBg)
+#define LASER_ON_BD  lv_color_hex(g_th->laserOnBd)
+#define LASER_ON_TX  lv_color_hex(g_th->laserOnTx)
+#define LASER_NA_TX  lv_color_hex(g_th->laserNaTx)
 
 static void cb_laser_pill(lv_event_t* e) {
   if (lv_event_get_code(e) == LV_EVENT_PRESSED) {
@@ -970,18 +1049,27 @@ static void laser_task() {
                        (idle || st.state == MachineState::Jog);
     const bool asleep = lv_disp_get_inactive_time(nullptr) >= LASER_IDLE_MS &&
                         (now - g_lastActivityMs) >= LASER_IDLE_MS;
-    const bool want = ready && laser_page(g_curPage) && !asleep && !g_laserManualOff;
+    // Apercu pendant le reglage de l'intensite dans REGL.
+    const bool preview = g_curPage == PG_SETTINGS &&
+                         (int32_t)(g_laserPreviewUntil - now) > 0;
+    const bool want = ready && (preview ||
+                      (laser_page(g_curPage) && !asleep && !g_laserManualOff));
     view = !ready ? LZ_UNAVAIL : (want ? LZ_ON : LZ_OFF);
     // Croix sur un point que la fraise ne peut pas atteindre : elle clignote
-    // (PILOT et ORIG ; pas pendant la mesure du decalage).
-    const bool blink = want && out != 0 && g_curPage != PG_MESURE;
+    // (PILOT et ORIG ; pas pendant la mesure du decalage ni l'apercu).
+    const bool blink = want && !preview && out != 0 && g_curPage != PG_MESURE;
     if (blink) phaseOn = ((now / LASER_BLINK_MS) & 1u) == 0;
     const bool outOn = want && phaseOn;
     // G-code refuse en alarme et pendant un jog : commande seulement au repos,
     // et pas juste apres l'envoi d'un jog (l'etat Idle affiche peut dater).
+    // Ecart minimal entre deux commandes : le curseur d'intensite en envoie
+    // une par valeur sinon.
+    static uint32_t lastCmdMs = 0;
     const bool jogBusy = (now - g_lastActivityMs) < 300 || (now - g_lastJogMs) < 300;
-    if (idle && !jobActive && !jogBusy && g_fluid->laserOutput() != (outOn ? 1 : 0)) {
+    if (idle && !jobActive && !jogBusy && (now - lastCmdMs) >= LASER_CMD_MS &&
+        !g_fluid->laserOutputIs(outOn)) {
       g_fluid->setLaserOutput(outOn);
+      lastCmdMs = now;
     }
   }
 
@@ -1008,7 +1096,8 @@ static void refresh_laser_sub() {
   if (!g_laserSub) return;
   char b[64];
   if (g_laserEnabled)
-    snprintf(b, sizeof(b), "#2ECC71 actif#  |  X %+.2f  Y %+.2f", g_laserOfs[0], g_laserOfs[1]);
+    snprintf(b, sizeof(b), "#%06lX actif#  |  X %+.2f  Y %+.2f", (unsigned long)g_th->ok,
+             g_laserOfs[0], g_laserOfs[1]);
   else
     snprintf(b, sizeof(b), "inactif  |  X %+.2f  Y %+.2f", g_laserOfs[0], g_laserOfs[1]);
   lv_label_set_text(g_laserSub, b);
@@ -1022,6 +1111,26 @@ static void cb_laser_switch(lv_event_t* e) {
   g_laserFinalOff = !on;
   save_laser_prefs();
   refresh_laser_sub();
+  laser_task();
+}
+
+// Curseur d'intensite (pas de 5 %) : la croix s'allume a la valeur choisie
+// pendant le reglage (si le homing est fait), valeur enregistree au lacher.
+static void cb_laser_power(lv_event_t* e) {
+  lv_obj_t* s = lv_event_get_target(e);
+  const uint8_t pct = (uint8_t)(lv_slider_get_value(s) * 5);
+  g_laserPreviewUntil = millis() + LASER_PREVIEW_MS;
+  if (pct != g_laserPct) {
+    g_laserPct = pct;
+    g_fluid->setLaserPower(pct);
+    if (g_laserPctLbl) lv_label_set_text_fmt(g_laserPctLbl, "%u %%", (unsigned)pct);
+  }
+  if (lv_event_get_code(e) == LV_EVENT_RELEASED) {
+    Preferences prefs;
+    prefs.begin("ui", false);
+    prefs.putUChar("laser_pct", g_laserPct);
+    prefs.end();
+  }
   laser_task();
 }
 
@@ -1206,8 +1315,8 @@ static void do_launch() {
     g_fluid->sendLine("G0 X0");
   }
 
-  // Pointeur laser : M65 part juste avant le fichier, la croix reste eteinte
-  // pendant tout le job.
+  // Pointeur laser : l'extinction (M67 E0 Q0) part juste avant le fichier, la
+  // croix reste eteinte pendant tout le job.
   const char* pre = g_laserEnabled ? FluidNC::laserOffCommand() : nullptr;
   if (g_job->start(g_selPath, pre)) {
     if (pre) g_fluid->noteLaserOff();
@@ -1518,14 +1627,23 @@ static void rebuild_file_list() {
   if (!g_fileList) return;
   lv_obj_clean(g_fileList);   // supprime les anciennes lignes
   free_thumbs();              // libere les tampons de miniatures
+  g_thumbFailMask = 0;
 
   if (!storage_ready()) {
     label(g_fileList, "Carte SD absente", 0, 0, F16, C_MUTE);
     return;
   }
 
+  errno = 0;
   File dir = SD.open(g_currentDir);
-  if (!dir) { label(g_fileList, "Dossier introuvable", 0, 0, F16, C_MUTE); return; }
+  if (!dir) {
+    // Cause de l'echec sur le port serie (ENOMEM : memoire epuisee).
+    const int e = errno;
+    Serial.printf("SD : ouverture de %s impossible, errno %d (%s)\n", g_currentDir, e, strerror(e));
+    mem_log("dossier");
+    label(g_fileList, "Dossier introuvable", 0, 0, F16, C_MUTE);
+    return;
+  }
 
   FileEntry* entries = (FileEntry*)malloc(sizeof(FileEntry) * MAX_FILES);
   if (!entries) {
@@ -1693,7 +1811,7 @@ static void build_detail(lv_obj_t* parent) {
          C_CARD2, C_ACC);
 
   // Zone d'apercu (la miniature y est inseree a l'ouverture)
-  lv_obj_t* prev = panel(parent, 12, 54, 394, 150, 8, lv_color_hex(0x0E0E10), C_BORDER);
+  lv_obj_t* prev = panel(parent, 12, 54, 394, 150, 8, C_WELL, C_BORDER);
   lv_obj_set_user_data(parent, prev);   // memorise le conteneur d'apercu
   label(prev, "parcours XY - vue de dessus", 8, 6, F12, C_MUTE);
   g_detailTime = label(prev, "Temps estim.: --", 186, 6, F12, C_SUB);
@@ -1734,7 +1852,7 @@ static void build_detail(lv_obj_t* parent) {
                          cb_detail_go, nullptr, C_ACC_BG, C_ACC);
 
   // Message de blocage (visible sinon)
-  g_detailMsg = panel(parent, 12, 274, 394, 40, 8, lv_color_hex(0x2A2210), C_WARN);
+  g_detailMsg = panel(parent, 12, 274, 394, 40, 8, C_WARN_BG, C_WARN);
   lv_obj_t* m = label(g_detailMsg,
       "Faites le homing puis definissez le zero piece pour lancer.",
       8, 0, F14, C_WARN);
@@ -1796,6 +1914,7 @@ static void manage_thumbnails() {
   if (is_scrolling) {
     g_lastScrollY = current_scroll_y;
     g_lastScrollTime = millis();
+    g_thumbFailMask = 0;
     // Si on scroll, on libère TOUTES les miniatures pour fluidifier et économiser la RAM
     for (uint32_t i = 0; i < cnt && i < (uint32_t)g_fileCount; i++) {
       lv_obj_t* row = lv_obj_get_child(g_fileList, i);
@@ -1839,6 +1958,7 @@ static void manage_thumbnails() {
     }
 
     if (g_fileIsDir[i]) continue; // Skip directory thumbnails
+    if (g_thumbFailMask & (1u << i)) continue;   // echec deja constate
 
     // --- Visible et sous la limite : on gère le chargement ---
     lv_obj_t* th  = lv_obj_get_child(row, 0);
@@ -1856,6 +1976,7 @@ static void manage_thumbnails() {
     uint32_t estTimeSec = 0;
     lv_obj_t* th_res = make_thumb(row, g_filePaths[i], 48, i, &estTimeSec, img);
     
+    if (!th_res) g_thumbFailMask |= (1u << i);
     if (th_res) {
       lv_obj_add_flag(th, LV_OBJ_FLAG_HIDDEN); // Cache le gris
       lv_obj_clear_flag(img, LV_OBJ_FLAG_HIDDEN); // Affiche l'image
@@ -1945,7 +2066,7 @@ static void build_job(lv_obj_t* parent) {
   lv_label_set_long_mode(g_jobName, LV_LABEL_LONG_DOT);
 
   // Apercu + position
-  lv_obj_t* prev = panel(parent, 12, 50, 130, 130, 7, lv_color_hex(0x0E0E10), C_BORDER);
+  lv_obj_t* prev = panel(parent, 12, 50, 130, 130, 7, C_WELL, C_BORDER);
   lv_obj_set_user_data(parent, prev);
   g_jobPosLbl = label(parent, "X --  Y --  Z --", 12, 188, F12, C_SUB);
 
@@ -1974,9 +2095,9 @@ static void build_job(lv_obj_t* parent) {
 
   // Pause / Stop
   g_jobBtnPause = button(parent, "Pause", 12, 254, 250, 40, F18, cb_job_pause,
-                         nullptr, lv_color_hex(0x2A2210), C_WARN);
+                         nullptr, C_WARN_BG, C_WARN);
   button(parent, "Stop", 270, 254, 136, 40, F18, cb_job_stop, nullptr,
-         lv_color_hex(0x2A1416), C_ERR);
+         C_ERR_BG, C_ERR);
 }
 
 // ========================================================================== //
@@ -2002,7 +2123,7 @@ static void build_probe(lv_obj_t* parent) {
   button(c1, "+", 350, 10, 30, 30, F20, cb_thk_plus, nullptr, C_CARD2, C_ACC);
 
   // Dernier palpage (les vitesses de palpage sont fixes : 150 puis 30 mm/min)
-  lv_obj_t* c3 = panel(parent, 12, 110, 394, 40, 7, lv_color_hex(0x16301F), C_OK);
+  lv_obj_t* c3 = panel(parent, 12, 110, 394, 40, 7, C_OK_BG, C_OK);
   g_probeLastLbl = label(c3, "Dernier palpage : -", 10, 0, F14, C_OK);
   lv_obj_align(g_probeLastLbl, LV_ALIGN_LEFT_MID, 4, 0);
 
@@ -2139,7 +2260,8 @@ static void refresh_dims() {
   }
   if (!g_dimSub) return;
   if (!dims_complete())
-    lv_label_set_text(g_dimSub, "depuis le 0 du homing, en mm  -  #FFB020 a completer#");
+    lv_label_set_text_fmt(g_dimSub, "depuis le 0 du homing, en mm  -  #%06lX a completer#",
+                          (unsigned long)g_th->warn);
   else if (g_workDim[2] <= 0)
     lv_label_set_text(g_dimSub, "depuis le 0 du homing, en mm  -  Z non controle");
   else
@@ -2151,8 +2273,8 @@ static lv_obj_t* modal_backdrop() {
   lv_obj_t* m = lv_obj_create(lv_layer_top());
   lv_obj_set_pos(m, 0, 0);
   lv_obj_set_size(m, 480, 320);
-  lv_obj_set_style_bg_color(m, lv_color_hex(0x000000), 0);
-  lv_obj_set_style_bg_opa(m, LV_OPA_70, 0);
+  lv_obj_set_style_bg_color(m, lv_color_black(), 0);
+  lv_obj_set_style_bg_opa(m, g_th->veilOpa, 0);
   lv_obj_set_style_border_width(m, 0, 0);
   lv_obj_set_style_radius(m, 0, 0);
   lv_obj_set_style_pad_all(m, 0, 0);
@@ -2456,7 +2578,6 @@ static void fit_compute(const char* path) {
     if (!(e.wmask & (1u << i))) { miss[nm++] = DIM_AX[i]; miss[nm++] = ' '; }
   if (nm) { miss[nm - 1] = 0; fit_msg(false, "Cotes %s non determinees", miss); }
   if (e.flags & gthumb::EXT_OFFSET) fit_msg(false, "G92/G10/G43.1 dans le fichier");
-  if (e.flags & gthumb::EXT_PLANE)  fit_msg(false, "Arcs hors plan XY : approche");
   const uint8_t otherWcs = e.wcsMask & (uint8_t)~(1u << st.wcs);
   for (int k = 0; k < 6; ++k) {
     if (otherWcs & (1u << k)) { fit_msg(false, "Repere G%d dans le fichier", 54 + k); break; }
@@ -2612,14 +2733,16 @@ static void fit_popup() {
   lv_obj_t* p = panel(g_fitPop, 24, 20, 432, 280, 10, C_CARD, C_ERR);
   label(p, "Piece hors zone d'usinage", 16, 12, F18, C_ERR);
 
-  // Depassements en blanc, reserves en orange (recolor LVGL).
+  // Depassements en couleur de texte, reserves en orange (recolor LVGL).
+  char warnTag[10];
+  snprintf(warnTag, sizeof warnTag, "#%06lX ", (unsigned long)g_th->warn);
   char txt[FIT_NMSG * 60];
   size_t o = 0;
   txt[0] = 0;
   for (uint8_t i = 0; i < g_fit.n && o < sizeof txt; ++i) {
     const bool over = i < g_fit.nOver;
     o += snprintf(txt + o, sizeof txt - o, "%s%s%s%s", i ? "\n" : "",
-                  over ? "" : "#FFB020 ", g_fit.msg[i], over ? "" : "#");
+                  over ? "" : warnTag, g_fit.msg[i], over ? "" : "#");
   }
   lv_obj_t* t = label(p, txt, 16, 42, F14, C_TXT);
   lv_label_set_recolor(t, true);
@@ -2634,8 +2757,8 @@ static void fit_popup() {
   button(p, "Annuler", 16, 182, 400, 42, F16, cb_fit_cancel, nullptr, C_ACC_BG, C_ACC);
 
   g_fitPopGo = button(p, "", 16, 232, 400, 36, F14, cb_fit_force, nullptr,
-                      lv_color_hex(0x301618), C_ERR);
-  lv_obj_set_style_bg_color(g_fitPopGo, lv_color_hex(0x4A1C20), LV_STATE_PRESSED);
+                      C_ERR_BG, C_ERR);
+  lv_obj_set_style_bg_color(g_fitPopGo, C_ERR_PR, LV_STATE_PRESSED);
   lv_obj_set_style_bg_color(g_fitPopGo, C_RAIL, LV_STATE_DISABLED);       // grise = desactive
   lv_obj_set_style_border_color(g_fitPopGo, C_BORDER, LV_STATE_DISABLED);
   lv_obj_add_state(g_fitPopGo, LV_STATE_DISABLED);
@@ -2653,6 +2776,63 @@ static void fit_launch_request() {
   fit_show_detail();
   if (g_fit.state == FIT_OVER) fit_popup();
   else                         do_launch();
+}
+
+// --- Mode clair / sombre ---------------------------------------------------- //
+// L'interrupteur de REGL ouvre une confirmation : le mode est enregistre puis
+// l'ecran redemarre (les couleurs sont figees a la construction des pages).
+// Impossible pendant un usinage. Annuler remet l'interrupteur en place.
+static lv_obj_t* g_themeSw  = nullptr;
+static lv_obj_t* g_themePop = nullptr;
+
+static void theme_pop_close() {
+  if (g_themePop) { lv_obj_del_async(g_themePop); g_themePop = nullptr; }
+}
+
+static void cb_theme_cancel(lv_event_t*) {
+  theme_pop_close();
+  if (!g_themeSw) return;
+  if (g_lightMode) lv_obj_add_state(g_themeSw, LV_STATE_CHECKED);
+  else             lv_obj_clear_state(g_themeSw, LV_STATE_CHECKED);
+}
+
+static void cb_theme_restart(lv_event_t*) {
+  if (g_job && g_job->isActive()) return;
+  Preferences prefs;
+  prefs.begin("ui", false);
+  prefs.putBool("light", !g_lightMode);
+  prefs.end();
+  delay(120);
+  ESP.restart();
+}
+
+static void theme_popup(bool toLight) {
+  theme_pop_close();
+  const bool busy = g_job && g_job->isActive();
+  g_themePop = modal_backdrop();
+  lv_obj_t* p = panel(g_themePop, 50, 75, 380, 170, 10, C_CARD, C_LINE);
+  label(p, toLight ? "Passer en mode clair ?" : "Passer en mode sombre ?", 16, 14, F18, C_TXT);
+  lv_obj_t* t = label(p, busy ? "Usinage en cours : redemarrage impossible.\n"
+                                "Reessayez a la fin de l'usinage."
+                              : "L'ecran redemarre pour appliquer le mode.\n"
+                                "Le homing sera a refaire.",
+                      16, 46, F14, C_SUB);
+  lv_obj_set_style_text_line_space(t, 4, 0);
+  button(p, "Annuler", 16, 104, 166, 44, F16, cb_theme_cancel, nullptr, C_CARD2, C_ACC);
+  lv_obj_t* go = button(p, "Redemarrer", 196, 104, 166, 44, F16, cb_theme_restart, nullptr,
+                        C_ACC_BG, C_ACC);
+  if (busy) {                                          // grise = desactive
+    lv_obj_add_state(go, LV_STATE_DISABLED);
+    lv_obj_set_style_bg_color(go, C_RAIL, LV_STATE_DISABLED);
+    lv_obj_set_style_border_color(go, C_BORDER, LV_STATE_DISABLED);
+    lv_obj_set_style_text_color(lv_obj_get_child(go, 0), C_MUTE, 0);
+  }
+}
+
+static void cb_theme_switch(lv_event_t* e) {
+  const bool want = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
+  if (want == g_lightMode) { theme_pop_close(); return; }
+  theme_popup(want);
 }
 
 static void build_settings(lv_obj_t* parent) {
@@ -2732,8 +2912,9 @@ static void build_settings(lv_obj_t* parent) {
   lv_obj_add_event_cb(sliderN, cb_nunchuk_sens, LV_EVENT_VALUE_CHANGED, nullptr);
   lv_obj_add_event_cb(sliderN, cb_nunchuk_sens, LV_EVENT_RELEASED, nullptr);
 
-  // Pointeur laser : option (interrupteur) + mesure assistee du decalage.
-  lv_obj_t* c6 = panel(parent, 12, 272, 394, 40, 8, C_CARD, C_BORDER);
+  // Pointeur laser : option (interrupteur), mesure assistee du decalage et
+  // intensite de la croix (PWM).
+  lv_obj_t* c6 = panel(parent, 12, 272, 394, 64, 8, C_CARD, C_BORDER);
   label(c6, "Pointeur laser", 12, 6, F14, C_TXT);
   g_laserSub = label(c6, "", 12, 24, F12, C_MUTE);
   lv_label_set_recolor(g_laserSub, true);
@@ -2743,10 +2924,26 @@ static void build_settings(lv_obj_t* parent) {
   lv_obj_set_size(sw, 44, 22);
   lv_obj_set_style_bg_color(sw, C_LINE, LV_PART_MAIN);
   lv_obj_set_style_bg_color(sw, C_ACC, (lv_style_selector_t)LV_PART_INDICATOR | LV_STATE_CHECKED);
-  lv_obj_set_style_bg_color(sw, C_TXT, LV_PART_KNOB);
+  lv_obj_set_style_bg_color(sw, C_KNOB, LV_PART_KNOB);
   if (g_laserEnabled) lv_obj_add_state(sw, LV_STATE_CHECKED);
   lv_obj_add_event_cb(sw, cb_laser_switch, LV_EVENT_VALUE_CHANGED, nullptr);
   button(c6, "Regler >", 290, 7, 90, 26, F14, cb_laser_regler, nullptr, C_CARD2, C_ACC);
+  label(c6, "Intensite", 12, 44, F12, C_SUB);
+  lv_obj_t* slL = lv_slider_create(c6);
+  lv_obj_set_size(slL, 248, 8);
+  lv_obj_set_pos(slL, 78, 48);
+  lv_slider_set_range(slL, 1, 20);              // 5 a 100 %, pas de 5 %
+  lv_slider_set_value(slL, g_laserPct / 5, LV_ANIM_OFF);
+  lv_obj_set_style_bg_color(slL, C_LINE, LV_PART_MAIN);
+  lv_obj_set_style_bg_color(slL, C_ACC,  LV_PART_INDICATOR);
+  lv_obj_set_style_bg_color(slL, C_ACC,  LV_PART_KNOB);
+  lv_obj_add_event_cb(slL, cb_laser_power, LV_EVENT_VALUE_CHANGED, nullptr);
+  lv_obj_add_event_cb(slL, cb_laser_power, LV_EVENT_PRESSING, nullptr);
+  lv_obj_add_event_cb(slL, cb_laser_power, LV_EVENT_RELEASED, nullptr);
+  g_laserPctLbl = label(c6, "", 338, 44, F12, C_TXT);
+  lv_obj_set_width(g_laserPctLbl, 44);
+  lv_obj_set_style_text_align(g_laserPctLbl, LV_TEXT_ALIGN_RIGHT, 0);
+  lv_label_set_text_fmt(g_laserPctLbl, "%u %%", (unsigned)g_laserPct);
 
   // Intensite LED
   lv_obj_t* c3 = panel(parent, 12, 152, 394, 54, 8, C_CARD, C_BORDER);
@@ -2776,6 +2973,19 @@ static void build_settings(lv_obj_t* parent) {
   };
   lv_obj_add_event_cb(slider, cb_led_brightness, LV_EVENT_VALUE_CHANGED, nullptr);
   lv_obj_add_event_cb(slider, cb_led_brightness, LV_EVENT_RELEASED, nullptr);
+
+  // Mode clair (interrupteur) — applique apres redemarrage, sur confirmation.
+  lv_obj_t* c7 = panel(parent, 12, 0, 394, 40, 8, C_CARD, C_BORDER);
+  label(c7, "Mode clair", 12, 6, F14, C_TXT);
+  label(c7, "fond clair, applique au redemarrage", 12, 24, F12, C_MUTE);
+  g_themeSw = lv_switch_create(c7);
+  lv_obj_set_pos(g_themeSw, 338, 9);
+  lv_obj_set_size(g_themeSw, 44, 22);
+  lv_obj_set_style_bg_color(g_themeSw, C_LINE, LV_PART_MAIN);
+  lv_obj_set_style_bg_color(g_themeSw, C_ACC, (lv_style_selector_t)LV_PART_INDICATOR | LV_STATE_CHECKED);
+  lv_obj_set_style_bg_color(g_themeSw, C_KNOB, LV_PART_KNOB);
+  if (g_lightMode) lv_obj_add_state(g_themeSw, LV_STATE_CHECKED);
+  lv_obj_add_event_cb(g_themeSw, cb_theme_switch, LV_EVENT_VALUE_CHANGED, nullptr);
 
   // Couleur de reference (accent) — en fin de liste ; appliquee apres redemarrage.
   lv_obj_t* c5 = panel(parent, 12, 48, 394, 52, 8, C_CARD, C_BORDER);
@@ -2848,8 +3058,11 @@ void ui_init(FluidNC* fluid, JobRunner* job) {
   }
   g_nunchukSensitivity = prefs.getInt("nunchuk_sens", 50);
 
-  // Couleur de reference (accent) : relue ici puis appliquee AVANT toute
-  // construction d'UI, pour que rail/pages/boutons prennent la bonne couleur.
+  // Mode clair / sombre puis couleur de reference (accent) : relus ici et
+  // appliques AVANT toute construction d'UI, pour que rail/pages/boutons
+  // prennent les bonnes couleurs (l'accent depend du mode).
+  g_lightMode = prefs.getBool("light", false);
+  g_th = g_lightMode ? &THEME_LIGHT : &THEME_DARK;
   if (!prefs.isKey("accent_idx")) {
     prefs.putUChar("accent_idx", ACCENT_DEFAULT);
   }
@@ -2860,6 +3073,11 @@ void ui_init(FluidNC* fluid, JobRunner* job) {
   g_laserOfs[0]  = prefs.getFloat("laser_dx", 0.0f);
   g_laserOfs[1]  = prefs.getFloat("laser_dy", 0.0f);
   g_orgByLaser   = prefs.getBool("org_laser", false);
+  // Intensite de la croix : 5 a 100 % par pas de 5, pleine puissance par defaut.
+  g_laserPct = prefs.getUChar("laser_pct", 100);
+  if (g_laserPct < 5 || g_laserPct > 100) g_laserPct = 100;
+  g_laserPct -= g_laserPct % 5;
+  g_fluid->setLaserPower(g_laserPct);
 
   // Dimensions d'usinage : 0 = non renseigne.
   for (int i = 0; i < 3; ++i) {
@@ -2872,11 +3090,11 @@ void ui_init(FluidNC* fluid, JobRunner* job) {
 
   // Theme LVGL neutralise : sans cela, le theme par defaut applique un BLEU fixe
   // aux sliders, scrollbars et surbrillances (independamment de nos #define).
-  // Primaire = accent courant, secondaire = gris neutre, mode sombre.
+  // Primaire = accent courant, secondaire = gris neutre, mode sombre ou clair.
   lv_disp_t* disp = lv_disp_get_default();
   lv_theme_t* th = lv_theme_default_init(disp, C_ACC,
                                          lv_palette_main(LV_PALETTE_GREY),
-                                         true, LV_FONT_DEFAULT);
+                                         g_th->dark, LV_FONT_DEFAULT);
   lv_disp_set_theme(disp, th);
 
   lv_obj_t* scr = lv_scr_act();
@@ -3018,7 +3236,8 @@ void ui_update(const MachineStatus& st) {
     if (g_btnHoming) {
       lv_obj_t* l = lv_obj_get_child(g_btnHoming, 0);
       if (l) {
-        if (homed) lv_label_set_text(l, "Homing  #00FF00 " LV_SYMBOL_OK "#");
+        if (homed) lv_label_set_text_fmt(l, "Homing  #%06lX " LV_SYMBOL_OK "#",
+                                         (unsigned long)g_th->ok);
         else       lv_label_set_text(l, "Homing");
       }
     }

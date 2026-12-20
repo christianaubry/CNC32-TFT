@@ -24,7 +24,7 @@ class JobRunner {
 
   // Ouvre `path` et démarre le streaming. Renvoie false si l'ouverture échoue
   // ou si un job est déjà en cours. `preamble` (optionnel) est envoyé juste
-  // avant la première ligne du fichier, avec suivi d'accusé (ex. "M65 P0").
+  // avant la première ligne du fichier, avec suivi d'accusé (ex. "M67 E0 Q0").
   bool start(const char* path, const char* preamble = nullptr);
 
   // À appeler très souvent depuis loop() : avance le streaming selon les accusés.

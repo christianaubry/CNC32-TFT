@@ -24,9 +24,10 @@ constexpr int   ARC_STEPS_MAX = 180;     // garde-fou sur les grands arcs
 constexpr float DEG2RAD       = 0.01745329252f;
 constexpr float kTwoPi        = 6.28318530718f;  // TWO_PI est déjà un macro d'Arduino.h
 const char*     THUMB_DIR     = "/thumbs";
-// Signature du format de cache. "CNTF" (sans encombrement) est périmé : ces
-// caches échouent à cacheValid() et sont régénérés au prochain scan.
-const char      MAGIC[5]      = "CNTG";
+// Signature du format de cache. "CNTF" (sans encombrement) et "CNTG" (arcs
+// G18/G19 approchés par leur corde) sont périmés : ces caches échouent à
+// cacheValid() et sont régénérés au prochain scan.
+const char      MAGIC[5]      = "CNTH";
 
 // En-tête du fichier de cache (.thb). Compact, sans rembourrage.
 struct __attribute__((packed)) ThumbHeader {
@@ -71,37 +72,52 @@ inline void extWork(const GState& st, const float p[3], uint8_t mask) {
 typedef void (*EmitFn)(void* ctx, float x0, float y0, float z0, float x1, float y1, float z1, int motion, float feed);
 
 // --- Interpolation d'un arc G2/G3 en petits segments -----------------------
-// `xyKnown` : X et Y connus au départ et à l'arrivée, l'arc compte alors dans
-// l'encombrement (ses extrémités sont relevées par processLine()).
-void emitArc(const GState& st, float ex, float ey, float ez, int dir,
-             bool hasIJ, float I, float J, bool hasR, float R,
-             EmitFn emit, void* ctx, bool xyKnown) {
-  const float sx = st.x, sy = st.y;
-  float cx, cy;
-  if (hasIJ) {                          // centre = départ + (I,J), toujours incrémental
-    cx = sx + I; cy = sy + J;
+// Axes du plan de l'arc (premier, second) et axe linéaire (hélice) :
+// G17 = X Y (Z), G18 = Z X (Y), G19 = Y Z (X). Dans cet ordre, G2 tourne en
+// sens horaire vu depuis le côté positif de l'axe linéaire, comme en G17.
+struct PlaneAxes { uint8_t a, b, l; };
+inline PlaneAxes planeAxes(int plane) {
+  if (plane == 18) return {2, 0, 1};
+  if (plane == 19) return {1, 2, 0};
+  return {0, 1, 2};
+}
+
+// `t` : arrivée (mm, pièce). `off` : I, J, K (centre = départ + offset, sur
+// les deux axes du plan) ; `hasOff` : au moins l'un des deux est donné.
+// `known` : axes connus au départ et à l'arrivée ; si les deux axes du plan
+// le sont, l'arc compte dans l'encombrement (ses extrémités sont relevées par
+// processLine()).
+void emitArc(const GState& st, const float t[3], int dir, const float off[3],
+             bool hasOff, bool hasR, float R, EmitFn emit, void* ctx, uint8_t known) {
+  const PlaneAxes pa = planeAxes(st.plane);
+  const float s[3] = {st.x, st.y, st.z};
+  const float sa = s[pa.a], sb = s[pa.b];
+  const float ea = t[pa.a], eb = t[pa.b];
+  float ca, cb;
+  if (hasOff) {                         // centre = départ + offset, toujours incrémental
+    ca = sa + off[pa.a]; cb = sb + off[pa.b];
   } else if (hasR) {                    // arc défini par rayon
-    const float dx = ex - sx, dy = ey - sy;
-    const float d  = sqrtf(dx * dx + dy * dy);
+    const float da = ea - sa, db = eb - sb;
+    const float d  = sqrtf(da * da + db * db);
     if (d < 1e-6f) return;              // dégénéré : R sans déplacement
     float hsq = R * R - d * d * 0.25f;
     if (hsq < 0) hsq = 0;
     const float h = sqrtf(hsq);
-    const float ux = -dy / d, uy = dx / d;
+    const float ua = -db / d, ub = da / d;
     const float sign = (dir == 2 ? -1.0f : 1.0f) * (R < 0 ? -1.0f : 1.0f);
-    cx = (sx + ex) * 0.5f + sign * h * ux;
-    cy = (sy + ey) * 0.5f + sign * h * uy;
-  } else {                              // ni I/J ni R : on dégrade en ligne
-    emit(ctx, sx, sy, st.z, ex, ey, ez, st.motion, st.feed);
+    ca = (sa + ea) * 0.5f + sign * h * ua;
+    cb = (sb + eb) * 0.5f + sign * h * ub;
+  } else {                              // ni offset ni R : on dégrade en ligne
+    emit(ctx, st.x, st.y, st.z, t[0], t[1], t[2], st.motion, st.feed);
     return;
   }
 
-  const float r = sqrtf((sx - cx) * (sx - cx) + (sy - cy) * (sy - cy));
-  if (r < 1e-6f) { emit(ctx, sx, sy, st.z, ex, ey, ez, st.motion, st.feed); return; }
+  const float r = sqrtf((sa - ca) * (sa - ca) + (sb - cb) * (sb - cb));
+  if (r < 1e-6f) { emit(ctx, st.x, st.y, st.z, t[0], t[1], t[2], st.motion, st.feed); return; }
 
-  float a0 = atan2f(sy - cy, sx - cx);
-  float a1 = atan2f(ey - cy, ex - cx);
-  const bool fullCircle = hasIJ && fabsf(ex - sx) < 1e-4f && fabsf(ey - sy) < 1e-4f;
+  float a0 = atan2f(sb - cb, sa - ca);
+  float a1 = atan2f(eb - cb, ea - ca);
+  const bool fullCircle = hasOff && fabsf(ea - sa) < 1e-4f && fabsf(eb - sb) < 1e-4f;
   if (dir == 2) {                       // G2 horaire : balayage négatif
     if (a1 >= a0) a1 -= kTwoPi;
     if (fullCircle) a1 = a0 - kTwoPi;
@@ -114,15 +130,18 @@ void emitArc(const GState& st, float ex, float ey, float ez, int dir,
 
   // Encombrement : un arc peut sortir du rectangle de ses extrémités. Ses points
   // extrêmes sont aux angles 0, 90, 180 et 270 degrés compris dans le balayage.
-  if (st.ext && xyKnown) {
+  const uint8_t planeMask = (uint8_t)((1u << pa.a) | (1u << pa.b));
+  if (st.ext && (known & planeMask) == planeMask) {
     for (int k = 0; k < 4; ++k) {
       const float th = k * (kTwoPi * 0.25f);
       float d = sweep >= 0 ? th - a0 : a0 - th;     // avance dans le sens de l'arc
       d = fmodf(d, kTwoPi);
       if (d < 0) d += kTwoPi;
       if (d <= fabsf(sweep) + 1e-6f) {
-        const float p[3] = {cx + r * cosf(th), cy + r * sinf(th), 0.0f};
-        extWork(st, p, 0x03);
+        float p[3] = {0.0f, 0.0f, 0.0f};
+        p[pa.a] = ca + r * cosf(th);
+        p[pa.b] = cb + r * sinf(th);
+        extWork(st, p, planeMask);
       }
     }
   }
@@ -131,14 +150,15 @@ void emitArc(const GState& st, float ex, float ey, float ez, int dir,
   if (steps < 2) steps = 2;
   if (steps > ARC_STEPS_MAX) steps = ARC_STEPS_MAX;
 
-  float px = sx, py = sy, pz = st.z;
+  float prev[3] = {s[0], s[1], s[2]};
   for (int i = 1; i <= steps; ++i) {
-    const float a  = a0 + sweep * i / steps;
-    const float nx = cx + r * cosf(a);
-    const float ny = cy + r * sinf(a);
-    const float nz = st.z + (ez - st.z) * i / steps;
-    emit(ctx, px, py, pz, nx, ny, nz, st.motion, st.feed);
-    px = nx; py = ny; pz = nz;
+    const float a = a0 + sweep * i / steps;
+    float p[3];
+    p[pa.a] = ca + r * cosf(a);
+    p[pa.b] = cb + r * sinf(a);
+    p[pa.l] = s[pa.l] + (t[pa.l] - s[pa.l]) * i / steps;
+    emit(ctx, prev[0], prev[1], prev[2], p[0], p[1], p[2], st.motion, st.feed);
+    prev[0] = p[0]; prev[1] = p[1]; prev[2] = p[2];
   }
 }
 
@@ -174,8 +194,10 @@ static bool parseFloat(char** pptr, float* outVal) {
 void processLine(char* s, GState& st, EmitFn emit, void* ctx) {
   float ax[3]  = {0, 0, 0};
   bool  has[3] = {false, false, false};
-  float I = 0, J = 0, R = 0, F = 0;
-  bool  hasI = false, hasJ = false, hasR = false, hasF = false;
+  float off[3]    = {0, 0, 0};                       // I, J, K (centre d'arc)
+  bool  hasOff[3] = {false, false, false};
+  float R = 0, F = 0;
+  bool  hasR = false, hasF = false;
   int   gc[8];                                       // codes G x10 (G38.2 -> 382)
   int   ng = 0;
   bool  inParen = false;
@@ -199,8 +221,9 @@ void processLine(char* s, GState& st, EmitFn emit, void* ctx) {
       case 'X': ax[0] = val; has[0] = true; break;
       case 'Y': ax[1] = val; has[1] = true; break;
       case 'Z': ax[2] = val; has[2] = true; break;
-      case 'I': I = val; hasI = true; break;
-      case 'J': J = val; hasJ = true; break;
+      case 'I': off[0] = val; hasOff[0] = true; break;
+      case 'J': off[1] = val; hasOff[1] = true; break;
+      case 'K': off[2] = val; hasOff[2] = true; break;
       case 'R': R = val; hasR = true; break;
       case 'F': F = val; hasF = true; break;
       default: break;                                  // S, M, N, T, P, L… ignorés
@@ -237,7 +260,8 @@ void processLine(char* s, GState& st, EmitFn emit, void* ctx) {
   // 3) Unités : tout est ramené en mm
   const float k = st.inch ? 25.4f : 1.0f;
   for (int i = 0; i < 3; ++i) ax[i] *= k;
-  I *= k; J *= k; R *= k;
+  for (int i = 0; i < 3; ++i) off[i] *= k;
+  R *= k;
   if (hasF) st.feed = F * k;
 
   const bool anyAxis = has[0] || has[1] || has[2];
@@ -310,17 +334,14 @@ void processLine(char* s, GState& st, EmitFn emit, void* ctx) {
   const bool    zChanged  = (t[2] != st.z);
   const uint8_t knownBoth = st.known & knownAfter;
 
-  if (isArc && st.plane != 17) {
-    // Arc hors du plan XY : tracé et encombrement approchés par la corde.
-    if (anyAxis) {
-      if (st.ext) st.ext->flags |= EXT_PLANE;
-      emit(ctx, st.x, st.y, st.z, t[0], t[1], t[2], motion, st.feed);
-    }
-  } else if (isArc && (xyChanged || hasI || hasJ)) {
-    // I et J sont optionnels indépendamment (l'absent vaut 0).
-    emitArc(st, t[0], t[1], t[2], motion, hasI || hasJ, I, J, hasR, R, emit, ctx,
-            (knownBoth & 0x03) == 0x03);
-  } else if (!isArc && (xyChanged || zChanged)) {
+  if (isArc) {
+    // Arc dans le plan G17, G18 ou G19. Les deux offsets du plan (I/J, I/K
+    // ou J/K) sont optionnels indépendamment (l'absent vaut 0).
+    const PlaneAxes pa = planeAxes(st.plane);
+    const bool planeOff = hasOff[pa.a] || hasOff[pa.b];
+    if (t[pa.a] != cur[pa.a] || t[pa.b] != cur[pa.b] || planeOff)
+      emitArc(st, t, motion, off, planeOff, hasR, R, emit, ctx, knownBoth);
+  } else if (xyChanged || zChanged) {
     emit(ctx, st.x, st.y, st.z, t[0], t[1], t[2], motion, st.feed);
   }
   // Point d'arrivée (ceux d'une droite sont entre le départ, déjà relevé, et l'arrivée)

@@ -101,14 +101,23 @@ class FluidNC {
   bool  hasMaxTravel(uint8_t axis) const { return axis < 2 && _maxTravelKnown[axis]; }
   float maxTravel(uint8_t axis)    const { return axis < 2 ? _maxTravel[axis] : 0.0f; }
 
-  // --- Pointeur laser (sortie numérique FluidNC, M64/M65) ------------------
-  // Allume ou éteint la sortie et mémorise l'état envoyé.
+  // --- Pointeur laser (sortie PWM FluidNC, M67 E0 Q<pourcentage>) ----------
+  // Allume (à la puissance réglée) ou éteint la sortie et mémorise l'envoi.
   void   setLaserOutput(bool on);
+  // Puissance de la croix allumée, 1 à 100 % (rapport cyclique PWM). Prise en
+  // compte au prochain allumage ; laserOutputIs(true) devient faux si elle
+  // diffère de la puissance envoyée, pour que l'écran la renvoie.
+  void    setLaserPower(uint8_t pct);
+  uint8_t laserPower() const { return _laserPct; }
   // État envoyé : -1 inconnu (démarrage, reset, alarme), 0 éteint, 1 allumé.
   int8_t laserOutput() const { return _laserOut; }
+  // Vrai si la sortie est déjà dans l'état voulu (allumée : à la puissance réglée).
+  bool   laserOutputIs(bool on) const {
+    return on ? (_laserOut == 1 && _laserSentPct == _laserPct) : _laserOut == 0;
+  }
   // À appeler quand l'extinction part par un autre chemin (début de fichier).
   void   noteLaserOff() { _laserOut = 0; }
-  static const char* laserOffCommand();   // "M65 P0"
+  static const char* laserOffCommand();   // "M67 E0 Q0"
 
   // --- Overrides d'avance (temps réel) -------------------------------------
   // delta = +10 / -10 / +1 / -1 (autres valeurs ignorées). Voir bytes GRBL.
@@ -184,8 +193,11 @@ class FluidNC {
   float    _probeXY[2]   = {0, 0};
   bool     _probeXYValid = false;
 
-  // Sortie du pointeur laser : -1 inconnu, 0 éteint, 1 allumé
+  // Sortie du pointeur laser : -1 inconnu, 0 éteint, 1 allumé ; puissance
+  // réglée et puissance envoyée au dernier allumage (en %).
   int8_t   _laserOut = -1;
+  uint8_t  _laserPct = 100;
+  uint8_t  _laserSentPct = 0;
 
   // Course machine X/Y lue dans la configuration FluidNC
   float    _maxTravel[2]      = {0, 0};

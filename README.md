@@ -54,9 +54,17 @@ Vous pouvez installer ou mettre à jour ce firmware directement depuis votre nav
 - **LED** : [FastLED](https://fastled.io)
 - **Persistance** : NVS (`Preferences`) — position de changement d'outil, zéro
   pièce (WCO + masque d'axes), épaisseur palpeur, calibration tactile,
-  luminosité LED, sensibilité Nunchuk, couleur d'accent, option et décalage du
-  pointeur laser, dimensions d'usinage
+  luminosité LED, sensibilité Nunchuk, couleur d'accent, mode clair, option,
+  décalage et intensité du pointeur laser, dimensions d'usinage
 - **Watchdog** : task WDT 5 s (panic + `esp32_exception_decoder` au moniteur)
+- **Mémoire** : LVGL alloue ses objets dans le tas système (`LV_MEM_CUSTOM`),
+  comme la carte SD et les miniatures. Le décodeur PNG de LovyanGFX est libéré
+  après le splash (~47 Ko, sinon gardé à vie), la SD est montée avec 3 fichiers
+  ouverts au plus (4 Ko chacun avec les secteurs de 4 Ko du core), et une
+  miniature n'est chargée que s'il reste 16 Ko libres. Le port série affiche la
+  mémoire libre au démarrage (`MEM demarrage`, ~97 Ko), mesurée en
+  `MALLOC_CAP_8BIT` : `ESP.getFreeHeap()` compte aussi l'IRAM, que `malloc`
+  ne peut pas utiliser.
 
 ## Architecture
 
@@ -68,7 +76,7 @@ src/
                         calibration tactile persistée en NVS
   fluidnc/FluidNC.*     Protocole GRBL/FluidNC (état, jog, zéro, homing, probe
                         2 passes, overrides, position outil + zéro pièce NVS,
-                        accusés ok/error, sortie pointeur laser M64/M65,
+                        accusés ok/error, sortie pointeur laser M67 (PWM),
                         course X/Y lue dans FluidNC, XY du dernier palpage)
   job/JobRunner.*       Streaming G-code SD → FluidNC à comptage de caractères
                         (fenêtre 120 o / 16 lignes en vol), macro M6,
@@ -80,7 +88,8 @@ src/
                         programme (capacité d'usinage)
   ui/ui.*               UI v3 : rail 6 boutons + 8 pages (PILOT, ORIG, FICH,
                         DETAIL, USIN, PROBE, REGL, MESURE), pool de
-                        miniatures, chargement paresseux au scroll,
+                        miniatures (alloué à la demande, 16 Ko laissés
+                        libres), chargement paresseux au scroll,
                         logique du pointeur laser
   led/LedControl.*      LED WS2812 d'état (vert/cyan/jaune/rouge pulsé…)
   nunchuk/NunchukCtrl.* Jog analogique Nunchuk (I2C, 20 Hz, contrôle de flux)
@@ -99,6 +108,14 @@ Rail de navigation à gauche (62 px), **6 onglets** : PILOT, ORIG, PALP, FICH,
 USIN, REGL. Direction visuelle « instrument pro » : fond quasi-noir, **couleur
 d'accent configurable** (Bleu/Cyan/Vert/Ambre/Orange/Violet, persistée en NVS,
 appliquée après reboot), cibles tactiles généreuses (tactile résistif).
+
+**Mode clair** (option de REGL, appliquée après redémarrage) : fonds gris très
+clair, cartes blanches, texte presque noir. Chaque couleur d'accent a une
+variante plus sombre pour ce mode, et les couleurs d'axes et d'états sont
+assombries, pour garder un contraste d'au moins 4,5:1 sur le blanc ; le texte
+posé sur un aplat d'accent passe en blanc. Les deux palettes sont décrites par
+la structure `Theme` de `ui.cpp` (`THEME_DARK`, `THEME_LIGHT`) ; le splash et
+la calibration tactile du démarrage restent noirs.
 
 **Convention des boutons** : tout bouton a la **bordure et le texte colorés**
 de la même couleur (l'accent ; ambre pour Pause, rouge pour Stop). Un bouton
@@ -173,8 +190,8 @@ FICH. L'élément choisi ou actif (onglet courant, pas de jog sélectionné, ét
     renseignées, fichier non analysé, zéro pièce non défini (seule la taille
     est vérifiée, et la 2e ligne donne la plage où placer le zéro pièce, en
     coordonnées machine), cotes non déterminées (programme tout en `G91`),
-    `G92`/`G10`/`G43.1` dans le fichier, arcs hors plan XY, autre repère
-    (`G55`…`G59`) que celui actif.
+    `G92`/`G10`/`G43.1` dans le fichier, autre repère (`G55`…`G59`) que celui
+    actif.
   - En cas de **dépassement**, *Lancer l'usinage* ouvre un **avertissement**
     qui liste les dépassements : **Annuler** (mis en avant) ou **Je sais ce
     que je fais, lancer quand meme !**, grisé avec un **décompte de 10 s**
@@ -209,9 +226,17 @@ Liste défilante (ascenseur à droite), dans cet ordre :
   borner les jogs après le homing (voir
   [Jog borné](#jog-borné-à-la-zone-dusinage)).
 - Calibration tactile, sensibilité Nunchuk.
-- **Pointeur laser** : interrupteur de l'option, décalage mesuré affiché, et
-  **Regler >** qui ouvre l'écran **Mesure du decalage**.
-- Intensité LED WS2812, couleur de référence (accent).
+- **Pointeur laser** : interrupteur de l'option, décalage mesuré affiché,
+  **Regler >** qui ouvre l'écran **Mesure du decalage**, et curseur
+  **Intensite** de la croix (5 à 100 %, pas de 5 %, NVS `laser_pct`). Pendant
+  le réglage, la croix s'allume à la valeur choisie (si le homing est fait),
+  jusqu'à 3 s après avoir lâché le curseur.
+- Intensité LED WS2812.
+- **Mode clair** : interrupteur. Le basculer ouvre une confirmation :
+  **Redemarrer** enregistre le choix (NVS `light`, namespace `ui`) et redémarre
+  l'écran, **Annuler** remet l'interrupteur en place. Le homing est à refaire
+  après le redémarrage. Impossible pendant un usinage (bouton grisé).
+- Couleur de référence (accent).
 
 Au démarrage, tant que X ou Y n'est pas renseigné, un message invite à le faire
 après le splash : **Renseigner** ouvre REGL et le clavier sur l'axe manquant
@@ -229,13 +254,21 @@ pièce** sans descendre l'outil. L'option est **coupée par défaut** (REGL).
 
   ```yaml
   user_outputs:
-    digital0_pin: gpio.XX   # un GPIO libre de la carte
+    analog0_pin: gpio.25   # GPIO25 de la carte FluidNC
+    analog0_hz: 1000       # fréquence PWM
   ```
 
-  Le TFT envoie `M64 P0` (allumer) et `M65 P0` (éteindre) ; la sortie `digital0`
-  est fixée dans le code.
+  Le laser est câblé sur le **GPIO25 de la carte FluidNC** (à ne pas confondre
+  avec le GPIO25 de l'écran, qui commande son rétroéclairage). La sortie est en
+  **PWM** pour régler l'intensité : le TFT envoie `M67 E0 Q<intensité en %>`
+  pour allumer et `M67 E0 Q0` pour éteindre ; la sortie `analog0` est fixée
+  dans le code. Test en console FluidNC : `M67 E0 Q50` puis `M67 E0 Q0`.
 - Un GPIO de l'ESP32 sort 3,3 V et quelques mA : pour un module laser 5 V,
-  passer par un transistor / MOSFET ou une sortie déjà amplifiée.
+  passer par un transistor / MOSFET ou une sortie déjà amplifiée. Le même
+  montage fait passer la PWM.
+- Un module en croix a souvent un petit régulateur intégré : la luminosité peut
+  ne pas suivre le pourcentage de façon linéaire, ou s'éteindre sous un seuil.
+  S'il clignote ou s'éteint trop tôt, baisser `analog0_hz` (500 Hz par exemple).
 - Le laser doit être **bien vertical** : s'il penche, le décalage varie avec la
   hauteur Z.
 
@@ -245,17 +278,19 @@ Le TFT décide seul ; règles de la plus forte à la plus faible :
 
 | Situation | Croix |
 |---|---|
-| Option désactivée | jamais (un seul `M65` à la désactivation) |
+| Option désactivée | jamais (une seule extinction à la désactivation) |
 | Homing pas fait, alarme, porte, homing en cours | éteinte |
-| Usinage, pause, changement d'outil M6 | éteinte (`M65` envoyé juste avant le fichier) |
+| Usinage, pause, changement d'outil M6 | éteinte (`M67 E0 Q0` envoyé juste avant le fichier) |
+| Réglage de l'intensité dans REGL | allumée pendant le réglage et 3 s après |
 | Écran autre que PILOT, ORIG ou Mesure | éteinte |
 | Aucune action depuis 3 min | éteinte (un toucher, un jog ou le Nunchuk la rallume) |
 | Coupée à la main avec la pastille LASER | éteinte tant qu'on reste sur ces écrans |
 | Sinon | allumée |
 
-`M64` / `M65` ne partent qu'au repos (`Idle`, FluidNC refuse le G-code en
-alarme et pendant un jog), seulement quand l'état doit changer ; l'état voulu
-est renvoyé après une alarme, un reset ou un jog.
+Les commandes `M67` ne partent qu'au repos (`Idle`, FluidNC refuse le G-code en
+alarme et pendant un jog), seulement quand l'état ou l'intensité doit changer,
+et au plus une toutes les 100 ms ; l'état voulu est renvoyé après une alarme,
+un reset ou un jog.
 
 La **pastille LASER** (PILOT, ORIG, Mesure) a quatre états : allumée (rouge),
 éteinte (accent, toucher pour rallumer), indisponible (grisée) et clignotante
@@ -359,8 +394,9 @@ fait. Zone en coordonnées machine :
   détection de fin (`[PRB:…]`), position X/Y du contact mémorisée (retour M6).
 - **Coches de session** : `axisCheck(axe)` / `toolChangeCheck()` → 0 jamais
   défini, 1 sauvegardé (NVS), 2 réglé depuis la mise sous tension.
-- **Pointeur laser** : `setLaserOutput(on)` (`M64 P0` / `M65 P0`) avec suivi de
-  l'état envoyé (inconnu après alarme, reset ou jog) ; course X/Y lue au
+- **Pointeur laser** : `setLaserOutput(on)` (`M67 E0 Q<intensité>` /
+  `M67 E0 Q0`) et `setLaserPower(%)`, avec suivi de l'état et de l'intensité
+  envoyés (état inconnu après alarme, reset ou jog) ; course X/Y lue au
   démarrage (`hasMaxTravel` / `maxTravel`).
 - **Accusés** : `takeAck(&error)` expose les `ok`/`error:` (streaming +
   contrôle de flux Nunchuk).
@@ -388,21 +424,24 @@ nettoyage des caches orphelins. Le temps d'usinage est estimé pendant la passe 
 (distance / feed, G0 à 2000 mm/min).
 
 La passe 1 relève aussi l'**encombrement** du programme (`gthumb::Extents`,
-stocké dans l'en-tête du cache, magic `CNTG`) pour la capacité d'usinage :
+stocké dans l'en-tête du cache, magic `CNTH`) pour la capacité d'usinage :
 
 - min/max par axe de **tous** les points atteints, G0 compris ; les arcs
-  comptent leurs extrêmes exacts (angles 0/90/180/270° du balayage) ;
+  comptent leurs extrêmes exacts (angles 0/90/180/270° du balayage), dans les
+  trois plans : `G17` (XY, `I`/`J`), `G18` (ZX, `I`/`K`) et `G19` (YZ,
+  `J`/`K`), axes ordonnés comme dans GRBL et FluidNC ;
 - un axe n'est connu qu'à partir de la première cote **absolue** qui le cite
   (la position de départ de la machine n'est pas dans le fichier) ;
 - `G20` converti en mm ; mots d'une ligne interprétés quel que soit leur ordre ;
 - `G53` relevé à part (coordonnées machine) ; `G28`/`G30` : point
   intermédiaire relevé, cotes inconnues ensuite ; `G38.x` : cible de palpage
   ignorée, cote inconnue ensuite ;
-- `G92`, `G10`, `G43.1` (décalage modifié), arcs `G18`/`G19` et repères
-  `G54`…`G59` utilisés sont signalés.
+- `G92`, `G10`, `G43.1` (décalage modifié) et repères `G54`…`G59` utilisés
+  sont signalés.
 
-Les caches de l'ancien format (`CNTF`, sans encombrement) sont régénérés au
-premier passage dans FICH après la mise à jour ; un fichier sans cache valide
+Les caches des anciens formats (`CNTF` sans encombrement, `CNTG` avec arcs
+`G18`/`G19` approchés par leur corde) sont régénérés au premier passage dans
+FICH après la mise à jour ; un fichier sans cache valide
 est aussi analysé à l'ouverture de sa vue détaillée (hors usinage en cours).
 
 > ⚠️ Ce n'est **pas** un rendu de la matière enlevée mais le parcours d'outil

@@ -14,7 +14,8 @@ constexpr uint8_t RT_FEED_MINUS10 = 0x92;
 constexpr uint8_t RT_FEED_PLUS1   = 0x93;
 constexpr uint8_t RT_FEED_MINUS1  = 0x94;
 
-// Sortie FluidNC du pointeur laser (config.yaml : user_outputs: digital0_pin).
+// Sortie FluidNC du pointeur laser (config.yaml : user_outputs: analog0_pin),
+// pilotée en PWM par M67 E0 Q<rapport cyclique en %>.
 constexpr int LASER_OUTPUT = 0;
 
 MachineState parseState(const String& s) {
@@ -350,16 +351,22 @@ uint8_t FluidNC::axisCheck(uint8_t axis) const {
 }
 
 const char* FluidNC::laserOffCommand() {
-  static char cmd[12];
-  snprintf(cmd, sizeof(cmd), "M65 P%d", LASER_OUTPUT);
+  static char cmd[16];
+  snprintf(cmd, sizeof(cmd), "M67 E%d Q0", LASER_OUTPUT);
   return cmd;
 }
 
+void FluidNC::setLaserPower(uint8_t pct) {
+  _laserPct = pct < 1 ? 1 : (pct > 100 ? 100 : pct);
+}
+
 void FluidNC::setLaserOutput(bool on) {
-  char buf[12];
-  snprintf(buf, sizeof(buf), "%s P%d", on ? "M64" : "M65", LASER_OUTPUT);
+  char buf[16];
+  const uint8_t q = on ? _laserPct : 0;
+  snprintf(buf, sizeof(buf), "M67 E%d Q%u", LASER_OUTPUT, (unsigned)q);
   sendLine(buf);
   _laserOut = on ? 1 : 0;
+  _laserSentPct = q;
 }
 
 void FluidNC::selectWCS(uint8_t wcs) {
@@ -527,9 +534,10 @@ void FluidNC::sendLine(const String& line) {
   _serial->print(line);
   _serial->write('\n');
   // Toute ligne peut déplacer la machine (G0, palpage, homing, job...), sauf
-  // les jogs (suivis par jog()), la sortie laser et les lectures de réglages.
-  if (!line.startsWith("$J=") && !line.startsWith("M64") &&
-      !line.startsWith("M65") && !line.startsWith("$/")) {
+  // les jogs (suivis par jog()), les sorties (laser M67, M64/M65) et les
+  // lectures de réglages.
+  if (!line.startsWith("$J=") && !line.startsWith("M64") && !line.startsWith("M65") &&
+      !line.startsWith("M67") && !line.startsWith("$/")) {
     noteMotion();
   }
 }

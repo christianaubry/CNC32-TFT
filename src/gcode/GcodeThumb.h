@@ -48,7 +48,7 @@ static_assert(sizeof(Extents) == 52, "Extents : format du cache .thb");
 
 enum : uint8_t {
   EXT_OFFSET = 0x01,  // G92, G10, G43.1 ou G49 : décalage modifié pendant le programme
-  EXT_PLANE  = 0x02,  // arcs hors du plan XY (G18/G19) : seules leurs extrémités sont relevées
+                      // 0x02 : libre (ancien EXT_PLANE, arcs G18/G19 désormais calculés)
 };
 
 // true si `name` (nom ou chemin) porte une extension G-code reconnue.

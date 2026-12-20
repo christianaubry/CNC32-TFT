@@ -15,6 +15,7 @@
 #include "ui/ui.h"
 #include "led/LedControl.h"
 #include "nunchuk/NunchukCtrl.h"
+#include "memlog.h"
 
 static FluidNC   fluid;
 static JobRunner job;
@@ -53,6 +54,7 @@ void setup() {
   
   ui_init(&fluid, &job);       // rail + 5 écrans
   nunchuk.begin();             // I2C Nunchuk
+  mem_log("demarrage");        // memoire libre une fois tout construit
   
   fluid.requestStatus();       // premier rapport au plus tôt
   
