@@ -23,6 +23,30 @@ static NunchukCtrl nunchuk;
 static uint32_t  lastStatusReq = 0;
 static const uint32_t STATUS_PERIOD_MS = 200;  // 5 Hz de rafraîchissement DRO
 
+// Commandes de maintenance sur le port série USB (outil tools/screenshot.py) :
+//   SHOT       capture de l'écran (voir display_screenshot)
+//   TAP x y    appui simulé au point (x, y)
+static void serial_commands() {
+  static char line[32];
+  static uint8_t len = 0;
+  while (Serial.available()) {
+    const char c = static_cast<char>(Serial.read());
+    if (c != '\n' && c != '\r') {
+      if (len < sizeof(line) - 1) line[len++] = c;
+      continue;
+    }
+    if (len == 0) continue;
+    line[len] = '\0';
+    len = 0;
+    int x = 0, y = 0;
+    if (strcmp(line, "SHOT") == 0) {
+      display_screenshot();
+    } else if (sscanf(line, "TAP %d %d", &x, &y) == 2) {
+      display_tap(x, y);
+    }
+  }
+}
+
 void setup() {
   Serial.begin(115200);
   Serial.println(F("CNC32-TFT app — démarrage"));
@@ -82,6 +106,7 @@ void loop() {
   ui_task();                   // progression / temps d'usinage
   led_tick();                  // animation LED
   nunchuk.update(&fluid);      // polling nunchuk
+  serial_commands();           // capture d'écran / appui simulé (USB)
 
   delay(5);
 }

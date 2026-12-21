@@ -91,9 +91,42 @@ static constexpr uint32_t BUF_LINES = 40;
 static lv_disp_draw_buf_t draw_buf;
 static lv_color_t buf1[SCREEN_W * BUF_LINES];
 
+// --- Capture d'écran et appui simulé (maintenance, port série USB) ----------
+// Pendant une capture, chaque zone rendue par LVGL est aussi envoyée sur le
+// port série : ligne « SHOT x1 y1 x2 y2 », puis les pixels RGB565 en plages
+// (1 octet de longueur 1..255, puis la couleur sur 2 octets, poids faible
+// d'abord), jusqu'à couvrir la zone. Voir tools/screenshot.py.
+static bool     shot_active = false;
+static bool     tap_pending = false;
+static int16_t  tap_x = 0, tap_y = 0;
+static uint32_t tap_until = 0;
+
+static void shot_send_area(const lv_area_t* area, const lv_color_t* px) {
+  const uint32_t w = area->x2 - area->x1 + 1;
+  const uint32_t h = area->y2 - area->y1 + 1;
+  Serial.printf("SHOT %d %d %d %d\n", area->x1, area->y1, area->x2, area->y2);
+  const uint16_t* p = reinterpret_cast<const uint16_t*>(px);
+  const uint32_t n = w * h;
+  uint8_t out[3];
+  uint32_t i = 0;
+  while (i < n) {
+    const uint16_t c = p[i];
+    uint32_t run = 1;
+    while (i + run < n && run < 255 && p[i + run] == c) ++run;
+    out[0] = static_cast<uint8_t>(run);
+    out[1] = static_cast<uint8_t>(c & 0xFF);
+    out[2] = static_cast<uint8_t>(c >> 8);
+    Serial.write(out, 3);
+    i += run;
+    if ((i & 0x3FF) < run) esp_task_wdt_reset();  // envoi lent à 115200 bauds
+  }
+  Serial.flush();
+}
+
 static void disp_flush(lv_disp_drv_t* drv, const lv_area_t* area, lv_color_t* px) {
   const uint32_t w = area->x2 - area->x1 + 1;
   const uint32_t h = area->y2 - area->y1 + 1;
+  if (shot_active) shot_send_area(area, px);
   lcd.startWrite();
   lcd.setAddrWindow(area->x1, area->y1, w, h);
   lcd.pushPixelsDMA(reinterpret_cast<uint16_t*>(px), w * h);
@@ -103,6 +136,17 @@ static void disp_flush(lv_disp_drv_t* drv, const lv_area_t* area, lv_color_t* px
 
 static void touch_read(lv_indev_drv_t*, lv_indev_data_t* data) {
   uint16_t x = 0, y = 0;
+  if (tap_pending) {               // appui simulé (commande série TAP)
+    if (millis() < tap_until) {
+      data->state   = LV_INDEV_STATE_PRESSED;
+      data->point.x = tap_x;
+      data->point.y = tap_y;
+      return;
+    }
+    tap_pending = false;
+    data->state = LV_INDEV_STATE_RELEASED;
+    return;
+  }
   if (lcd.getTouch(&x, &y)) {
     data->state   = LV_INDEV_STATE_PRESSED;
     data->point.x = x;
@@ -162,6 +206,23 @@ void display_init() {
   if (needs_cal) {
     display_calibrate();
   }
+}
+
+void display_screenshot() {
+  esp_task_wdt_reset();
+  shot_active = true;
+  lv_obj_invalidate(lv_scr_act());
+  lv_refr_now(nullptr);
+  shot_active = false;
+  Serial.println("SHOT END");
+  esp_task_wdt_reset();
+}
+
+void display_tap(int16_t x, int16_t y, uint16_t ms) {
+  tap_x = x;
+  tap_y = y;
+  tap_until = millis() + ms;
+  tap_pending = true;
 }
 
 void display_set_brightness(uint8_t value) {
