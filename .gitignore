@@ -7,7 +7,7 @@
 
 # Dossiers de test et cache
 /GCODE/
-/__pycache__/
+__pycache__/
 *.txt
 
 # Fichiers compilés
